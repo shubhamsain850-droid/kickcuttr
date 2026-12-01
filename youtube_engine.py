@@ -10,6 +10,16 @@ Accurately extracts:
 import base64
 import json
 import os
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+
+def _fast_json_loads(raw_bytes):
+    if _orjson is not None:
+        return _orjson.loads(raw_bytes)
+    return json.loads(raw_bytes.decode("utf-8", errors="replace") if isinstance(raw_bytes, (bytes, bytearray)) else raw_bytes)
 import re
 import subprocess
 import threading
@@ -836,11 +846,14 @@ def parse_all_chat_messages(json_lines, video_id: str = "") -> dict:
     for line in json_lines:
         if not line:
             continue
-        line_str = line if isinstance(line, str) else json.dumps(line)
-        if not line_str.strip():
+        if isinstance(line, dict):
+            walk_tree(line)
+            continue
+        line_str = str(line).strip()
+        if not line_str:
             continue
         try:
-            parsed = json.loads(line_str)
+            parsed = _fast_json_loads(line_str)
             walk_tree(parsed)
         except Exception:
             pass
@@ -1806,14 +1819,17 @@ def fetch_innertube_stream_data(
         player_meta_fetched = False
         next_meta: dict = {}
 
-        # 1. Fetch continuation token and metadata via direct InnerTube /next + /player APIs
+        # 1. Fetch continuation token and metadata via direct InnerTube /next (+ /player when needed)
         if not api_key or not cont_token:
             api_key = api_key or "AIzaSyAO_FJ2SlqAE4AqClSpNX8xydHGNeZaL0F"
-            player_meta = _fetch_player_meta(video_id, timeout=6, sess=session)
-            player_meta_fetched = True
-            if not title and player_meta.get("title"):
-                title = player_meta["title"]
+            need_player_upfront = (not include_all_chat) or (limit is None)
+            player_fut = None
+            pm_exec = None
+            if need_player_upfront:
+                pm_exec = ThreadPoolExecutor(max_workers=1)
+                player_fut = pm_exec.submit(_fetch_player_meta, video_id, 6, None)
 
+            next_data = None
             try:
                 next_resp = session.post(
                     "https://www.youtube.com/youtubei/v1/next",
@@ -1821,22 +1837,38 @@ def fetch_innertube_stream_data(
                     timeout=12,
                 )
                 if next_resp.status_code == 200:
-                    next_data = next_resp.json()
+                    next_data = _fast_json_loads(next_resp.content)
                     lcr = _find_live_chat_renderer(next_data)
                     cont_token = _extract_lcr_token(lcr)
-                    next_meta = _extract_next_video_meta(
-                        next_data,
-                        video_id,
-                        sess=session,
-                        fetch_rss=not bool(player_meta.get("upload_date")),
-                    )
-                    if not title and next_meta.get("title"):
-                        title = next_meta["title"]
             except Exception as ex:
                 print(f"[InnerTube Next API Error] {video_id}: {ex}")
 
+            if player_fut is not None:
+                try:
+                    player_meta = player_fut.result() or {}
+                    player_meta_fetched = True
+                except Exception:
+                    player_meta = {}
+                finally:
+                    pm_exec.shutdown(wait=False)
+                if not title and player_meta.get("title"):
+                    title = player_meta["title"]
+
+            if isinstance(next_data, dict):
+                next_meta = _extract_next_video_meta(
+                    next_data,
+                    video_id,
+                    sess=session,
+                    fetch_rss=not bool(player_meta.get("upload_date")),
+                )
+                if not title and next_meta.get("title"):
+                    title = next_meta["title"]
+
             html = ""
             if not cont_token:
+                if not player_meta_fetched:
+                    player_meta = _fetch_player_meta(video_id, timeout=6, sess=session)
+                    player_meta_fetched = True
                 restricted = _check_playability_restriction(video_id, title or f"Live Stream [{video_id}]", "", player_meta)
                 if restricted:
                     return restricted
@@ -2127,14 +2159,14 @@ def fetch_innertube_stream_data(
                 "continuation": current_chunk_token
             }
 
-            r = session.post(api_url, json=payload, timeout=10)
+            r = session.post(api_url, json=payload, timeout=8)
             if r.status_code != 200:
                 if "get_live_chat_replay" in api_url:
                     api_url = f"https://www.youtube.com/youtubei/v1/live_chat/get_live_chat?key={api_key}"
-                    r = session.post(api_url, json=payload, timeout=10)
+                    r = session.post(api_url, json=payload, timeout=8)
                 if r.status_code != 200:
                     break
-            data = r.json()
+            data = _fast_json_loads(r.content)
 
             chat_cont = (
                 data.get("continuationContents", {}).get("liveChatReplayContinuation")
