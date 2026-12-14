@@ -297,7 +297,7 @@ def parse_amount(text: str) -> tuple[float, str]:
 
 
 def _get_youtube_cookies_path() -> Optional[Path]:
-    """Locate cookies.txt across local, Render Secret Files, or env-injected cookies."""
+    """Locate cookies.txt across Render Secret Files, local, or env-injected cookies (writable /tmp copy)."""
     candidates = [
         Path("/etc/secrets/cookies.txt"),
         Path("cookies.txt"),
@@ -307,6 +307,13 @@ def _get_youtube_cookies_path() -> Optional[Path]:
     for p in candidates:
         try:
             if p.exists() and p.stat().st_size > 100:
+                if str(p).startswith("/etc/secrets"):
+                    tmp_cp = Path("/tmp/cookies.txt")
+                    try:
+                        tmp_cp.write_text(p.read_text(encoding="utf-8", errors="ignore"), encoding="utf-8")
+                        return tmp_cp.resolve()
+                    except Exception:
+                        pass
                 return p.resolve()
         except Exception:
             pass
@@ -4305,6 +4312,13 @@ def fetch_video_transcript(
     translation_langs = []
     fetch_ua = android_ua
     saw_bot_block = False
+    diag_info = {
+        "secret_exists": Path("/etc/secrets/cookies.txt").exists(),
+        "cookie_src": "",
+        "watch_ps": "",
+        "watch_logged_in": None,
+        "ydl_err": "",
+    }
 
     def _apply_vd(vd: dict):
         nonlocal title, channel_name, duration_sec
@@ -4341,7 +4355,9 @@ def fetch_video_transcript(
         if not caption_tracks:
             w_sess = _create_youtube_comments_session()
             try:
-                has_cookies = _get_youtube_cookies_path() is not None
+                cp_active = _get_youtube_cookies_path()
+                has_cookies = cp_active is not None
+                diag_info["cookie_src"] = cp_active.name if cp_active else "none"
                 if has_cookies:
                     tv_ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
                     vd, trs, tls, ps = _extract_innertube_transcript_player(
@@ -4363,13 +4379,15 @@ def fetch_video_transcript(
                 if not caption_tracks:
                     rw = w_sess.get(f"https://www.youtube.com/watch?v={video_id}", timeout=12)
                     if rw.status_code == 200:
+                        diag_info["watch_logged_in"] = ('"LOGGED_IN":true' in rw.text)
                         if "LOGIN_REQUIRED" in rw.text or "Sign in to confirm" in rw.text:
                             saw_bot_block = True
-                        m_pr = re.search(r'ytInitialPlayerResponse\s*=\s*(\{.+?\});\s*(?:var\s|</script>)', rw.text, re.S)
+                        m_pr = re.search(r'ytInitialPlayerResponse\s*=\s*(\{.+?\});\s*(?:var\s|if\s*\(|</script>)', rw.text, re.S)
                         if m_pr:
                             try:
                                 pr = json.loads(m_pr.group(1))
                                 ps = str((pr.get("playabilityStatus") or {}).get("status") or "").upper()
+                                diag_info["watch_ps"] = ps
                                 if ps == "LOGIN_REQUIRED":
                                     saw_bot_block = True
                                 _apply_vd(pr.get("videoDetails") or {})
@@ -4424,6 +4442,7 @@ def fetch_video_transcript(
                                         "baseUrl": ent["url"],
                                     })
             except Exception as ydl_err:
+                diag_info["ydl_err"] = str(ydl_err)[:140]
                 if "Sign in to confirm" in str(ydl_err) or "LOGIN_REQUIRED" in str(ydl_err):
                     saw_bot_block = True
 
@@ -4441,6 +4460,7 @@ def fetch_video_transcript(
                     "video_id": video_id,
                     "title": title,
                     "channel": channel_name,
+                    "diag": diag_info,
                     "message": (
                         f'Captions exist on YouTube for "{title}", but YouTube challenged this cloud server ("Sign in to confirm you\'re not a bot"). Please retry shortly.'
                         if has_transcript_panel
