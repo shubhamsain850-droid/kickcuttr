@@ -296,11 +296,56 @@ def parse_amount(text: str) -> tuple[float, str]:
     return val, currency
 
 
+def _get_youtube_cookies_path() -> Optional[Path]:
+    """Locate cookies.txt across local, Render Secret Files, or env-injected cookies."""
+    candidates = [
+        Path("/etc/secrets/cookies.txt"),
+        Path("cookies.txt"),
+        Path(__file__).parent / "cookies.txt",
+        Path("/tmp/cookies.txt"),
+    ]
+    for p in candidates:
+        try:
+            if p.exists() and p.stat().st_size > 100:
+                return p.resolve()
+        except Exception:
+            pass
+
+    raw_b64 = (os.environ.get("YOUTUBE_COOKIES_B64") or "").strip()
+    raw_txt = (os.environ.get("YOUTUBE_COOKIES_TXT") or os.environ.get("YOUTUBE_COOKIES") or "").strip()
+    decoded = ""
+    if raw_b64:
+        try:
+            decoded = base64.b64decode(raw_b64).decode("utf-8", errors="ignore")
+        except Exception:
+            decoded = ""
+    elif raw_txt:
+        decoded = raw_txt
+
+    if decoded and ("youtube.com" in decoded or "# Netscape HTTP Cookie File" in decoded):
+        tmp_cp = Path("/tmp/cookies.txt" if os.name != "nt" else Path(__file__).parent / ".tmp_cookies.txt")
+        try:
+            tmp_cp.write_text(decoded, encoding="utf-8")
+            if tmp_cp.stat().st_size > 100:
+                return tmp_cp.resolve()
+        except Exception:
+            pass
+    return None
+
+
+def _get_youtube_proxies() -> Optional[dict]:
+    """Return requests proxy dict when YOUTUBE_PROXY_URL or YT_PROXY_URL is configured."""
+    proxy_url = (os.environ.get("YOUTUBE_PROXY_URL") or os.environ.get("YT_PROXY_URL") or "").strip()
+    if proxy_url:
+        return {"http": proxy_url, "https": proxy_url}
+    return None
+
+
 def get_cookie_arg() -> list[str]:
-    """Check for local cookies.txt in current or backend directory."""
-    for p in [Path("cookies.txt"), Path(__file__).parent / "cookies.txt", Path("/tmp/cookies.txt")]:
-        if p.exists() and p.stat().st_size > 100:
-            return ["--cookies", str(p.resolve())]
+    """Check for local or secret-mounted cookies.txt."""
+    cp = _get_youtube_cookies_path()
+    if cp:
+        return ["--cookies", str(cp)]
     return []
 
 
@@ -2452,21 +2497,23 @@ def fetch_innertube_stream_data(
 # ─────────────────────────────────────────────
 
 def _create_youtube_comments_session() -> requests.Session:
-    """Create a hardened requests Session with optional cookies for public comment fetching."""
+    """Create a hardened requests Session with optional cookies & proxy for YouTube fetching."""
     session = requests.Session()
     session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9",
     })
-    for p in [Path("cookies.txt"), Path(__file__).parent / "cookies.txt", Path("/tmp/cookies.txt")]:
-        if p.exists() and p.stat().st_size > 100:
-            try:
-                cj = http.cookiejar.MozillaCookieJar(str(p.resolve()))
-                cj.load(ignore_discard=True, ignore_expires=True)
-                session.cookies.update(cj)
-                break
-            except Exception:
-                pass
+    proxies = _get_youtube_proxies()
+    if proxies:
+        session.proxies.update(proxies)
+    cp = _get_youtube_cookies_path()
+    if cp:
+        try:
+            cj = http.cookiejar.MozillaCookieJar(str(cp))
+            cj.load(ignore_discard=True, ignore_expires=True)
+            session.cookies.update(cj)
+        except Exception:
+            pass
     return session
 
 
@@ -4144,14 +4191,16 @@ def _parse_vtt_text(vtt_text: str) -> list[dict]:
 
 
 def _fetch_caption_segments_for_url(sess: requests.Session, base_url: str, ua: str) -> list[dict]:
-    """Try raw timedtext URL, fmt-stripped plain XML URL, and VTT fallback until non-empty segments return."""
+    """Try raw timedtext URL, fmt=srv1, fmt-stripped plain XML URL, and VTT fallback until non-empty segments return."""
     if not base_url:
         return []
     base_no_fmt = re.sub(r'([?&])fmt=[^&]*(&?)', lambda m: m.group(1) if m.group(2) else '', base_url).rstrip('?&')
     sep = "&" if "?" in base_no_fmt else "?"
+    srv1_url = f"{base_no_fmt}{sep}fmt=srv1"
     vtt_url = f"{base_no_fmt}{sep}fmt=vtt"
     candidates = [
         (base_url, "xml"),
+        (srv1_url, "xml"),
         (base_no_fmt, "xml"),
         (vtt_url, "vtt"),
     ]
@@ -4172,6 +4221,59 @@ def _fetch_caption_segments_for_url(sess: requests.Session, base_url: str, ua: s
     return []
 
 
+def _extract_innertube_transcript_player(
+    sess: requests.Session,
+    video_id: str,
+    client_cfg: dict,
+    ua: str,
+    c_num: str,
+    c_ver: str,
+) -> tuple[dict, list, list, str]:
+    """Call YouTube InnerTube /player for a single client profile and return (meta, tracks, tlangs, play_status)."""
+    try:
+        r_p = sess.post(
+            "https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqAE4AqClSpNX8xydHGNeZaL0F",
+            json={"context": {"client": client_cfg}, "videoId": video_id},
+            headers={
+                "User-Agent": ua,
+                "Content-Type": "application/json",
+                "X-YouTube-Client-Name": c_num,
+                "X-YouTube-Client-Version": c_ver,
+            },
+            timeout=12,
+        )
+        if r_p.status_code != 200:
+            return {}, [], [], ""
+        p_data = r_p.json()
+        ps = str((p_data.get("playabilityStatus") or {}).get("status") or "").upper()
+        vd = p_data.get("videoDetails") or {}
+        cap_ren = (p_data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
+        tracks = cap_ren.get("captionTracks") or []
+        tlangs = cap_ren.get("translationLanguages") or []
+        return vd, tracks, tlangs, ps
+    except Exception:
+        return {}, [], [], ""
+
+
+def _check_next_has_transcript(sess: requests.Session, video_id: str) -> tuple[str, str, bool]:
+    """Check InnerTube /next (WORKS even when /player hits LOGIN_REQUIRED) for real title, channel & caption existence."""
+    try:
+        r_n = sess.post(
+            "https://www.youtube.com/youtubei/v1/next?key=AIzaSyAO_FJ2SlqAE4AqClSpNX8xydHGNeZaL0F",
+            json={"context": {"client": {"clientName": "WEB", "clientVersion": "2.20261106.00.00", "hl": "en", "gl": "US"}}, "videoId": video_id},
+            headers={"User-Agent": INNERTUBE_HEADERS["User-Agent"], "Content-Type": "application/json"},
+            timeout=10,
+        )
+        if r_n.status_code != 200:
+            return "", "", False
+        txt = r_n.text
+        has_panel = "getTranscriptEndpoint" in txt
+        nm = _extract_next_video_meta(r_n.json(), video_id, sess=sess, fetch_rss=False)
+        return str(nm.get("title") or "").strip(), str(nm.get("channel") or "").strip(), has_panel
+    except Exception:
+        return "", "", False
+
+
 def fetch_video_transcript(
     video_id: str,
     language: Optional[str] = None,
@@ -4181,12 +4283,18 @@ def fetch_video_transcript(
 ) -> dict:
     """
     Fast In-Memory YouTube Transcript & Subtitles Fetcher.
-    Uses InnerTube ANDROID /player + timedtext XML with Watch-HTML fallback.
-    Supports manual captions, auto-generated (ASR) captions, track selection & bounded word limits.
+    Combines ANDROID, IOS, ANDROID_VR, cookie-backed TVHTML5/WEB/Watch HTML, and yt-dlp fallbacks,
+    plus /next caption-panel verification so cloud bot-challenges never falsely report NO_CAPTIONS_AVAILABLE.
     """
     t0 = time.time()
-    android_ua = "com.google.android.youtube/20.10.38 (Linux; U; Android 14)"
+    android_ua = "com.google.android.youtube/21.26.364 (Linux; U; Android 11) gzip"
+    ios_ua = "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    vr_ua = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+
     session = requests.Session()
+    proxies = _get_youtube_proxies()
+    if proxies:
+        session.proxies.update(proxies)
     session.cookies.set("SOCS", "CAESEwgDEgk2ODQzMjY3OTgaAmVuIAEaBgiA_LyaBg", domain=".youtube.com")
     session.cookies.set("CONSENT", "YES+cb", domain=".youtube.com")
 
@@ -4196,71 +4304,84 @@ def fetch_video_transcript(
     caption_tracks = []
     translation_langs = []
     fetch_ua = android_ua
+    saw_bot_block = False
+
+    def _apply_vd(vd: dict):
+        nonlocal title, channel_name, duration_sec
+        if vd.get("title") and title.startswith("Video ["):
+            title = str(vd["title"]).strip()
+        if vd.get("author") and channel_name == "YouTube Creator":
+            channel_name = str(vd["author"]).strip()
+        if vd.get("lengthSeconds") and not duration_sec:
+            try:
+                duration_sec = int(vd["lengthSeconds"])
+            except Exception:
+                pass
 
     try:
-        # 1. Primary path: InnerTube ANDROID /player (clean timedtext XML without PoT blocks)
-        try:
-            r_and = session.post(
-                "https://www.youtube.com/youtubei/v1/player",
-                json={
-                    "context": {
-                        "client": {
-                            "clientName": "ANDROID",
-                            "clientVersion": "20.10.38",
-                            "androidSdkVersion": 34,
-                            "hl": "en",
-                            "gl": "US",
-                        }
-                    },
-                    "videoId": video_id,
-                },
-                headers={"User-Agent": android_ua, "Content-Type": "application/json"},
-                timeout=12,
-            )
-            if r_and.status_code == 200:
-                p_data = r_and.json()
-                vd = p_data.get("videoDetails") or {}
-                if vd.get("title"):
-                    title = str(vd["title"]).strip()
-                if vd.get("author"):
-                    channel_name = str(vd["author"]).strip()
-                if vd.get("lengthSeconds"):
-                    try:
-                        duration_sec = int(vd["lengthSeconds"])
-                    except Exception:
-                        pass
-                cap_ren = (p_data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
-                caption_tracks = cap_ren.get("captionTracks") or []
-                translation_langs = cap_ren.get("translationLanguages") or []
-        except Exception:
-            pass
+        # 1. Cookie-free multi-client InnerTube discovery (ANDROID -> IOS -> ANDROID_VR)
+        client_probes = [
+            (android_ua, "3", "21.26.364", {"clientName": "ANDROID", "clientVersion": "21.26.364", "androidSdkVersion": 30, "osName": "Android", "osVersion": "11", "hl": "en", "gl": "US"}),
+            (ios_ua, "5", "21.26.4", {"clientName": "IOS", "clientVersion": "21.26.4", "deviceMake": "Apple", "deviceModel": "iPhone16,2", "osName": "iPhone", "osVersion": "18.3.2.22D82", "hl": "en", "gl": "US"}),
+            (vr_ua, "28", "1.65.10", {"clientName": "ANDROID_VR", "clientVersion": "1.65.10", "deviceMake": "Oculus", "deviceModel": "Quest 3", "androidSdkVersion": 32, "osName": "Android", "osVersion": "12L", "hl": "en", "gl": "US"}),
+        ]
+        for ua_try, c_num, c_ver, cfg in client_probes:
+            vd, trs, tls, ps = _extract_innertube_transcript_player(session, video_id, cfg, ua_try, c_num, c_ver)
+            _apply_vd(vd)
+            if ps in ("LOGIN_REQUIRED", "UNPLAYABLE", "ERROR"):
+                saw_bot_block = True
+            if tls and not translation_langs:
+                translation_langs = tls
+            if trs:
+                caption_tracks = trs
+                fetch_ua = ua_try
+                break
 
-        # 2. Fallback: Watch page ytInitialPlayerResponse if ANDROID returned no tracks
+        # 2. Cookie/Watch HTML + TVHTML5 fallback (bypasses datacenter LOGIN_REQUIRED when cookies/secret mounted)
         if not caption_tracks:
             w_sess = _create_youtube_comments_session()
             try:
-                rw = w_sess.get(f"https://www.youtube.com/watch?v={video_id}", timeout=12)
-                if rw.status_code == 200:
-                    m_pr = re.search(r'ytInitialPlayerResponse\s*=\s*(\{.+?\});\s*(?:var\s|</script>)', rw.text, re.S)
-                    if m_pr:
-                        try:
-                            pr = json.loads(m_pr.group(1))
-                            vd = pr.get("videoDetails") or {}
-                            if vd.get("title"):
-                                title = str(vd["title"]).strip()
-                            if vd.get("author"):
-                                channel_name = str(vd["author"]).strip()
-                            if vd.get("lengthSeconds"):
-                                duration_sec = int(vd["lengthSeconds"])
-                            cap_ren = (pr.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
-                            caption_tracks = cap_ren.get("captionTracks") or []
-                            if not translation_langs:
-                                translation_langs = cap_ren.get("translationLanguages") or []
-                            if caption_tracks:
-                                fetch_ua = w_sess.headers.get("User-Agent", fetch_ua)
-                                session = w_sess
-                        except Exception:
-                            pass
+                has_cookies = _get_youtube_cookies_path() is not None
+                if has_cookies:
+                    tv_ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
+                    vd, trs, tls, ps = _extract_innertube_transcript_player(
+                        w_sess,
+                        video_id,
+                        {"clientName": "TVHTML5", "clientVersion": "7.20260707.07.00", "hl": "en", "gl": "US"},
+                        tv_ua,
+                        "7",
+                        "7.20260707.07.00",
+                    )
+                    _apply_vd(vd)
+                    if trs:
+                        caption_tracks = trs
+                        if tls and not translation_langs:
+                            translation_langs = tls
+                        fetch_ua = tv_ua
+                        session = w_sess
+
+                if not caption_tracks:
+                    rw = w_sess.get(f"https://www.youtube.com/watch?v={video_id}", timeout=12)
+                    if rw.status_code == 200:
+                        if "LOGIN_REQUIRED" in rw.text or "Sign in to confirm" in rw.text:
+                            saw_bot_block = True
+                        m_pr = re.search(r'ytInitialPlayerResponse\s*=\s*(\{.+?\});\s*(?:var\s|</script>)', rw.text, re.S)
+                        if m_pr:
+                            try:
+                                pr = json.loads(m_pr.group(1))
+                                ps = str((pr.get("playabilityStatus") or {}).get("status") or "").upper()
+                                if ps == "LOGIN_REQUIRED":
+                                    saw_bot_block = True
+                                _apply_vd(pr.get("videoDetails") or {})
+                                cap_ren = (pr.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
+                                caption_tracks = cap_ren.get("captionTracks") or []
+                                if not translation_langs:
+                                    translation_langs = cap_ren.get("translationLanguages") or []
+                                if caption_tracks:
+                                    fetch_ua = w_sess.headers.get("User-Agent", fetch_ua)
+                                    session = w_sess
+                            except Exception:
+                                pass
             finally:
                 if session is not w_sess:
                     try:
@@ -4268,7 +4389,64 @@ def fetch_video_transcript(
                     except Exception:
                         pass
 
+        # 3. yt-dlp fallback discovery if still empty (catches edge clients/cookie configs)
         if not caption_tracks:
+            try:
+                import yt_dlp
+                ydl_opts = {
+                    "skip_download": True,
+                    "quiet": True,
+                    "no_warnings": True,
+                }
+                cp = _get_youtube_cookies_path()
+                if cp:
+                    ydl_opts["cookiefile"] = str(cp)
+                if proxies:
+                    ydl_opts["proxy"] = proxies["https"]
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+                    if info:
+                        if info.get("title") and title.startswith("Video ["):
+                            title = str(info["title"]).strip()
+                        if info.get("uploader") and channel_name == "YouTube Creator":
+                            channel_name = str(info["uploader"]).strip()
+                        if info.get("duration") and not duration_sec:
+                            duration_sec = int(info["duration"] or 0)
+                        for is_auto, pool in [(False, info.get("subtitles") or {}), (True, info.get("automatic_captions") or {})]:
+                            for lc, fmts in pool.items():
+                                ent = next((x for x in (fmts or []) if x.get("ext") in ("srv1", "srv3", "vtt", "ttml") and x.get("url")), None)
+                                if ent:
+                                    caption_tracks.append({
+                                        "languageCode": lc,
+                                        "kind": "asr" if is_auto else "",
+                                        "name": {"simpleText": str(ent.get("name") or lc)},
+                                        "isTranslatable": False,
+                                        "baseUrl": ent["url"],
+                                    })
+            except Exception as ydl_err:
+                if "Sign in to confirm" in str(ydl_err) or "LOGIN_REQUIRED" in str(ydl_err):
+                    saw_bot_block = True
+
+        if not caption_tracks:
+            next_title, next_channel, has_transcript_panel = _check_next_has_transcript(session, video_id)
+            if next_title and title.startswith("Video ["):
+                title = next_title
+            if next_channel and channel_name == "YouTube Creator":
+                channel_name = next_channel
+            if has_transcript_panel or saw_bot_block:
+                return {
+                    "success": False,
+                    "error": "YOUTUBE_BOT_BLOCKED",
+                    "has_captions_on_youtube": bool(has_transcript_panel),
+                    "video_id": video_id,
+                    "title": title,
+                    "channel": channel_name,
+                    "message": (
+                        f'Captions exist on YouTube for "{title}", but YouTube challenged this cloud server ("Sign in to confirm you\'re not a bot"). Please retry shortly.'
+                        if has_transcript_panel
+                        else "YouTube temporarily challenged this server with a bot check before reading caption tracks. Please retry shortly."
+                    ),
+                }
             return {
                 "success": False,
                 "error": "NO_CAPTIONS_AVAILABLE",
@@ -4444,10 +4622,11 @@ def fetch_video_transcript(
                     "writesubtitles": True,
                     "writeautomaticsub": True,
                 }
-                for cp in [Path("cookies.txt"), Path(__file__).parent / "cookies.txt", Path("/tmp/cookies.txt")]:
-                    if cp.exists() and cp.stat().st_size > 100:
-                        ydl_opts["cookiefile"] = str(cp.resolve())
-                        break
+                cp = _get_youtube_cookies_path()
+                if cp:
+                    ydl_opts["cookiefile"] = str(cp)
+                if proxies:
+                    ydl_opts["proxy"] = proxies["https"]
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
                     subs_dict = info.get("subtitles") or {}
