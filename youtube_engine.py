@@ -2484,7 +2484,12 @@ def _extract_next_continuation_token(endpoints: list) -> Optional[str]:
     return None
 
 
-def _parse_comment_entity_payloads(mutations: list, pages: int, item_id: str) -> list[dict]:
+def _parse_comment_entity_payloads(
+    mutations: list,
+    pages: int,
+    item_id: str,
+    parent_comment_id: str = "",
+) -> list[dict]:
     """Normalize InnerTube commentEntityPayload mutations into standard comment dictionaries."""
     page_comments = []
     page_seen = set()
@@ -2529,19 +2534,180 @@ def _parse_comment_entity_payloads(mutations: list, pages: int, item_id: str) ->
 
             page_comments.append({
                 "id": cid,
+                "parent_comment_id": parent_comment_id,
+                "is_reply": bool(parent_comment_id),
                 "author": author,
                 "author_id": author_id,
                 "author_avatar": avatar,
                 "published_time": published_time,
                 "likes": likes_num,
                 "likes_display": likes_text,
-                "reply_count": reply_count,
+                "reply_count": 0 if parent_comment_id else reply_count,
                 "is_pinned": False,
                 "is_hearted": is_hearted,
                 "text": text,
                 "video_id": item_id
             })
     return page_comments
+
+
+def _extract_thread_reply_targets(endpoints: list) -> list[tuple[str, str]]:
+    """Extract (parent_comment_id, reply_continuation_token) pairs from InnerTube thread renderers."""
+    targets = []
+    seen_pairs = set()
+    for ep in endpoints or []:
+        for k in ("reloadContinuationItemsCommand", "appendContinuationItemsAction"):
+            if k not in ep:
+                continue
+            for ci in ep[k].get("continuationItems", []):
+                ctr = ci.get("commentThreadRenderer") if isinstance(ci, dict) else None
+                if not ctr:
+                    continue
+                parent_id = (
+                    ctr.get("commentViewModel", {}).get("commentViewModel", {}).get("commentId")
+                    or ctr.get("comment", {}).get("commentRenderer", {}).get("commentId")
+                    or ""
+                )
+                if not parent_id:
+                    continue
+                rep_contents = ctr.get("replies", {}).get("commentRepliesRenderer", {}).get("contents", [])
+                for rc in rep_contents:
+                    rcir = rc.get("continuationItemRenderer", {}) if isinstance(rc, dict) else {}
+                    ep_cmd = rcir.get("continuationEndpoint", {})
+                    rtok = (
+                        ep_cmd.get("continuationCommand", {}).get("token")
+                        or ep_cmd.get("continuation")
+                        or ""
+                    )
+                    if rtok and (parent_id, rtok) not in seen_pairs:
+                        seen_pairs.add((parent_id, rtok))
+                        targets.append((parent_id, rtok))
+                        break
+    return targets
+
+
+def _fetch_single_thread_replies(
+    parent_id: str,
+    reply_token: str,
+    api_key: str,
+    client_version: str,
+    innertube_endpoint: str,
+    item_id: str,
+    base_cookies: dict,
+    max_replies: int = 40,
+    max_pages: int = 3,
+) -> tuple[str, list[dict]]:
+    """Fetch bounded reply rows for a single parent comment thread using thread-local HTTP session."""
+    sess = requests.Session()
+    sess.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    for ck, cv in (base_cookies or {}).items():
+        try:
+            sess.cookies.set(ck, cv, domain=".youtube.com")
+        except Exception:
+            pass
+
+    replies: list[dict] = []
+    seen_rids: set[str] = set()
+    cur_tok = reply_token
+    seen_rtoks: set[str] = set()
+    page_num = 0
+    try:
+        while cur_tok and cur_tok not in seen_rtoks and len(replies) < max_replies and page_num < max_pages:
+            seen_rtoks.add(cur_tok)
+            page_num += 1
+            r_rep = sess.post(
+                f"https://www.youtube.com/youtubei/v1/{innertube_endpoint}?key={api_key}",
+                json={
+                    "context": {"client": {"clientName": "WEB", "clientVersion": client_version}},
+                    "continuation": cur_tok,
+                },
+                timeout=8,
+            )
+            if r_rep.status_code != 200:
+                break
+            r_data = r_rep.json()
+            muts = r_data.get("frameworkUpdates", {}).get("entityBatchUpdate", {}).get("mutations", [])
+            parsed = _parse_comment_entity_payloads(muts, page_num, item_id, parent_comment_id=parent_id)
+            for item_r in parsed:
+                rid = item_r.get("id")
+                if not rid or rid == parent_id or rid in seen_rids:
+                    continue
+                seen_rids.add(rid)
+                replies.append(item_r)
+                if len(replies) >= max_replies:
+                    break
+            if len(replies) >= max_replies:
+                break
+            cur_tok = _extract_next_continuation_token(r_data.get("onResponseReceivedEndpoints", []))
+    except Exception:
+        pass
+    finally:
+        try:
+            sess.close()
+        except Exception:
+            pass
+    return parent_id, replies
+
+
+def _fetch_page_replies_map(
+    endpoints: list,
+    api_key: str,
+    client_version: str,
+    innertube_endpoint: str,
+    item_id: str,
+    base_session: requests.Session,
+    remaining_budget: int,
+    t0: float,
+    soft_time_limit: float,
+    skip_parent_ids: Optional[set[str]] = None,
+) -> dict[str, list[dict]]:
+    """Concurrently fetch nested replies for comment threads on the current page within budget/time bounds."""
+    if remaining_budget <= 1 or (time.time() - t0) > (soft_time_limit - 4.0):
+        return {}
+    targets = _extract_thread_reply_targets(endpoints)
+    if skip_parent_ids:
+        targets = [(pid, rtok) for pid, rtok in targets if pid not in skip_parent_ids]
+    if not targets:
+        return {}
+
+    per_thread_cap = min(40, max(5, remaining_budget))
+    targets = targets[:min(len(targets), max(1, remaining_budget))]
+    base_cookies = {}
+    try:
+        base_cookies = base_session.cookies.get_dict()
+    except Exception:
+        pass
+
+    reply_map: dict[str, list[dict]] = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(
+                _fetch_single_thread_replies,
+                pid,
+                rtok,
+                api_key,
+                client_version,
+                innertube_endpoint,
+                item_id,
+                base_cookies,
+                per_thread_cap,
+                3,
+            )
+            for pid, rtok in targets
+        ]
+        for fut in as_completed(futs):
+            if (time.time() - t0) > soft_time_limit:
+                break
+            try:
+                pid, r_list = fut.result(timeout=9)
+                if r_list:
+                    reply_map[pid] = r_list
+            except Exception:
+                pass
+    return reply_map
 
 
 def _paginate_innertube_comments(
@@ -2556,10 +2722,13 @@ def _paginate_innertube_comments(
     skip_in_page: int,
     t0: float,
     source_type: str = "video",
+    include_replies: bool = False,
+    skip_done_ids: Optional[list[str]] = None,
 ) -> dict:
     """Shared bounded InnerTube comment pagination engine for videos and Community Posts."""
     comments = []
     seen_ids = set()
+    page_skip_ids = set(skip_done_ids or [])
     seen_tokens = set()
     unique_authors = set()
     total_likes = 0
@@ -2580,6 +2749,7 @@ def _paginate_innertube_comments(
                 "ep": innertube_endpoint,
                 "st": source_type,
                 "title": title,
+                "ir": bool(include_replies),
             })
             break
 
@@ -2601,42 +2771,79 @@ def _paginate_innertube_comments(
             break
         c_data = r_c.json()
 
-        next_token = _extract_next_continuation_token(c_data.get("onResponseReceivedEndpoints", []))
+        endpoints = c_data.get("onResponseReceivedEndpoints", [])
+        next_token = _extract_next_continuation_token(endpoints)
         mutations = c_data.get("frameworkUpdates", {}).get("entityBatchUpdate", {}).get("mutations", [])
         page_comments = _parse_comment_entity_payloads(mutations, pages, item_id)
+        reply_map = (
+            _fetch_page_replies_map(
+                endpoints=endpoints,
+                api_key=api_key,
+                client_version=client_version,
+                innertube_endpoint=innertube_endpoint,
+                item_id=item_id,
+                base_session=session,
+                remaining_budget=limit - len(comments),
+                t0=t0,
+                soft_time_limit=soft_time_limit,
+                skip_parent_ids=page_skip_ids,
+            )
+            if include_replies
+            else {}
+        )
 
-        slice_comments = page_comments[skip_in_page:] if skip_in_page > 0 else page_comments
+        slice_comments = page_comments if page_skip_ids else (page_comments[skip_in_page:] if skip_in_page > 0 else page_comments)
+        page_emitted_ids: list[str] = []
         hit_limit_mid_page = False
         for offset_j, item_c in enumerate(slice_comments):
             cid = item_c.get("id")
-            if cid and cid in seen_ids:
+            if cid and (cid in seen_ids or cid in page_skip_ids):
                 continue
             if len(comments) >= limit:
                 has_more = True
                 next_cursor = _encode_cursor("ctm1:", {
                     "t": current_page_token,
-                    "s": skip_in_page + offset_j,
+                    "s": 0 if page_skip_ids else (skip_in_page + offset_j),
+                    "sd": list(page_skip_ids | set(page_emitted_ids)),
                     "k": api_key,
                     "v": client_version,
                     "ep": innertube_endpoint,
                     "st": source_type,
                     "title": title,
+                    "ir": bool(include_replies),
                 })
                 hit_limit_mid_page = True
                 break
 
             if cid:
                 seen_ids.add(cid)
+                page_emitted_ids.append(cid)
             item_copy = dict(item_c)
             item_copy["idx"] = len(comments) + 1
             unique_authors.add(item_copy["author"])
             total_likes += item_copy["likes"]
             comments.append(item_copy)
 
+            if include_replies and cid and cid in reply_map:
+                for rep_item in reply_map[cid]:
+                    if len(comments) >= limit:
+                        break
+                    rid = rep_item.get("id")
+                    if rid and rid in seen_ids:
+                        continue
+                    if rid:
+                        seen_ids.add(rid)
+                    rep_copy = dict(rep_item)
+                    rep_copy["idx"] = len(comments) + 1
+                    unique_authors.add(rep_copy["author"])
+                    total_likes += rep_copy["likes"]
+                    comments.append(rep_copy)
+
         if hit_limit_mid_page:
             break
 
         skip_in_page = 0
+        page_skip_ids.clear()
         if len(comments) >= limit and next_token:
             has_more = True
             next_cursor = _encode_cursor("ctm1:", {
@@ -2647,6 +2854,7 @@ def _paginate_innertube_comments(
                 "ep": innertube_endpoint,
                 "st": source_type,
                 "title": title,
+                "ir": bool(include_replies),
             })
             break
 
@@ -2672,6 +2880,7 @@ def fetch_community_post_comments(
     post_id: str,
     max_comments: int = 300,
     continuation_token: Optional[str] = None,
+    include_replies: bool = False,
 ) -> dict:
     """
     Direct InnerTube Community Post Comments Fetcher (resolve_url -> FEpost_detail /browse -> /browse continuation).
@@ -2680,6 +2889,8 @@ def fetch_community_post_comments(
     session = _create_youtube_comments_session()
     limit = max(1, int(max_comments or 300))
     cursor = _decode_cursor(continuation_token, "ctm1:")
+    page_skip_ids = set(cursor.get("sd") or []) if cursor else set()
+    use_replies = bool(include_replies or (cursor and cursor.get("ir")))
 
     try:
         api_key = cursor.get("k") if cursor else None
@@ -2773,6 +2984,7 @@ def fetch_community_post_comments(
                 "message": "Comments are disabled or empty on this Community Post."
             }
 
+        use_replies = bool(include_replies or (cursor and cursor.get("ir")))
         return _paginate_innertube_comments(
             session=session,
             api_key=api_key,
@@ -2785,6 +2997,8 @@ def fetch_community_post_comments(
             skip_in_page=skip_in_page,
             t0=t0,
             source_type="community_post",
+            include_replies=use_replies,
+            skip_done_ids=(cursor.get("sd") if cursor else None),
         )
     except Exception as e:
         print(f"[Community Post Comments Error] {e}")
@@ -2795,6 +3009,7 @@ def fetch_video_comments(
     video_id: str,
     max_comments: int = 300,
     continuation_token: Optional[str] = None,
+    include_replies: bool = False,
 ) -> dict:
     """
     Ultra-Fast Direct InnerTube Video Comments Fetcher.
@@ -2810,6 +3025,8 @@ def fetch_video_comments(
 
     limit = max(1, int(max_comments or 300))
     cursor = _decode_cursor(continuation_token, "ctm1:")
+    page_skip_ids = set(cursor.get("sd") or []) if cursor else set()
+    use_replies = bool(include_replies or (cursor and cursor.get("ir")))
 
     try:
         api_key = cursor.get("k") if cursor else None
@@ -2936,8 +3153,10 @@ def fetch_video_comments(
                 next_cursor = _encode_cursor("ctm1:", {
                     "t": token,
                     "s": skip_in_page,
+                    "sd": list(page_skip_ids),
                     "k": api_key,
                     "title": title,
+                    "ir": use_replies,
                 })
                 break
 
@@ -2987,92 +3206,78 @@ def fetch_video_comments(
 
             # Extract from frameworkUpdates mutations (modern YouTube format)
             mutations = c_data.get("frameworkUpdates", {}).get("entityBatchUpdate", {}).get("mutations", [])
-            page_comments = []
-            page_seen = set()
-            for mut in mutations:
-                p_mut = mut.get("payload", {})
-                if "commentEntityPayload" in p_mut:
-                    cep = p_mut["commentEntityPayload"]
-                    props = cep.get("properties", {})
-                    cid = props.get("commentId") or f"p{pages}_c_{len(page_comments)+1}"
-                    if cid in page_seen:
-                        continue
-                    page_seen.add(cid)
+            page_comments = _parse_comment_entity_payloads(mutations, pages, video_id)
+            for pc in page_comments:
+                cid_p = pc.get("id")
+                if cid_p and cid_p in pinned_cids:
+                    pc["is_pinned"] = True
 
-                    author_obj = cep.get("author", {})
-                    author = author_obj.get("displayName") or props.get("authorButtonA11y") or "Commenter"
-                    author_id = author_obj.get("channelId", "")
-                    avatar = author_obj.get("avatarThumbnailUrl", "")
-                    text = props.get("content", {}).get("content", "")
-                    published_time = props.get("publishedTime", "")
+            reply_map = (
+                _fetch_page_replies_map(
+                    endpoints=endpoints,
+                    api_key=api_key,
+                    client_version="2.20261106.00.00",
+                    innertube_endpoint="next",
+                    item_id=video_id,
+                    base_session=session,
+                    remaining_budget=limit - len(comments),
+                    t0=t0,
+                    soft_time_limit=soft_time_limit,
+                    skip_parent_ids=page_skip_ids,
+                )
+                if use_replies
+                else {}
+            )
 
-                    toolbar = cep.get("toolbar", {})
-                    likes_text = toolbar.get("likeCountNotliked") or toolbar.get("likeCountLiked") or "0"
-                    likes_num = 0
-                    try:
-                        clean_l = str(likes_text).upper().replace(",", "").strip()
-                        if "K" in clean_l:
-                            likes_num = int(float(clean_l.replace("K", "")) * 1000)
-                        elif "M" in clean_l:
-                            likes_num = int(float(clean_l.replace("M", "")) * 1000000)
-                        elif clean_l.isdigit():
-                            likes_num = int(clean_l)
-                    except Exception:
-                        pass
-
-                    reply_count = 0
-                    try:
-                        reply_count = int(toolbar.get("replyCount", 0))
-                    except Exception:
-                        pass
-
-                    is_hearted = bool(toolbar.get("heartActiveTooltip"))
-                    is_pinned = bool(cid in pinned_cids or props.get("isPinned") or cep.get("pinnedText"))
-
-                    page_comments.append({
-                        "id": cid,
-                        "author": author,
-                        "author_id": author_id,
-                        "author_avatar": avatar,
-                        "published_time": published_time,
-                        "likes": likes_num,
-                        "likes_display": likes_text,
-                        "reply_count": reply_count,
-                        "is_pinned": is_pinned,
-                        "is_hearted": is_hearted,
-                        "text": text,
-                        "video_id": video_id
-                    })
-
-            slice_comments = page_comments[skip_in_page:] if skip_in_page > 0 else page_comments
+            slice_comments = page_comments if page_skip_ids else (page_comments[skip_in_page:] if skip_in_page > 0 else page_comments)
+            page_emitted_ids: list[str] = []
             hit_limit_mid_page = False
             for offset_j, item_c in enumerate(slice_comments):
                 cid = item_c.get("id")
-                if cid and cid in seen_ids:
+                if cid and (cid in seen_ids or cid in page_skip_ids):
                     continue
                 if len(comments) >= limit:
                     has_more = True
                     next_cursor = _encode_cursor("ctm1:", {
                         "t": current_page_token,
-                        "s": skip_in_page + offset_j,
+                        "s": 0 if page_skip_ids else (skip_in_page + offset_j),
+                        "sd": list(page_skip_ids | set(page_emitted_ids)),
                         "k": api_key,
                         "title": title,
+                        "ir": use_replies,
                     })
                     hit_limit_mid_page = True
                     break
 
                 if cid:
                     seen_ids.add(cid)
+                    page_emitted_ids.append(cid)
                 item_copy = dict(item_c)
                 item_copy["idx"] = len(comments) + 1
                 unique_authors.add(item_copy["author"])
                 total_likes += item_copy["likes"]
                 comments.append(item_copy)
 
+                if use_replies and cid and cid in reply_map:
+                    for rep_item in reply_map[cid]:
+                        if len(comments) >= limit:
+                            break
+                        rid = rep_item.get("id")
+                        if rid and rid in seen_ids:
+                            continue
+                        if rid:
+                            seen_ids.add(rid)
+                        rep_copy = dict(rep_item)
+                        rep_copy["idx"] = len(comments) + 1
+                        unique_authors.add(rep_copy["author"])
+                        total_likes += rep_copy["likes"]
+                        comments.append(rep_copy)
+
             if hit_limit_mid_page:
                 break
 
             skip_in_page = 0
+            page_skip_ids.clear()
             if len(comments) >= limit and next_token:
                 has_more = True
                 next_cursor = _encode_cursor("ctm1:", {
@@ -3080,6 +3285,7 @@ def fetch_video_comments(
                     "s": 0,
                     "k": api_key,
                     "title": title,
+                    "ir": use_replies,
                 })
                 break
 
