@@ -523,6 +523,21 @@ def fetch_comments_endpoint(
     )
 
 
+@router.post("/transcript-tracks")
+def transcript_tracks_endpoint(
+    req: VideoMetadataRequest,
+    ticket: Optional[dict] = Depends(require_public_or_extract_ticket),
+):
+    """Lightweight free subtitle/transcript track discovery before word/credit extraction."""
+    url = (req.url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="YouTube Video or Shorts URL is required.")
+    vid = extract_video_id(url)
+    if not vid or len(vid) != 11:
+        raise HTTPException(status_code=400, detail="Invalid YouTube Video or Shorts URL / ID.")
+    return fetch_video_transcript(vid, tracks_only=True)
+
+
 @router.post("/fetch-transcript")
 def fetch_transcript_endpoint(
     req: FetchTranscriptRequest,

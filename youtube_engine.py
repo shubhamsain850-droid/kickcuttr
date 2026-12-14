@@ -4177,6 +4177,7 @@ def fetch_video_transcript(
     language: Optional[str] = None,
     translate_to: Optional[str] = None,
     max_words: Optional[int] = None,
+    tracks_only: bool = False,
 ) -> dict:
     """
     Fast In-Memory YouTube Transcript & Subtitles Fetcher.
@@ -4301,6 +4302,30 @@ def fetch_video_transcript(
 
         normalized_tracks.sort(key=lambda x: (x["is_auto_generated"], x["language_code"] != "en", x["name"].lower()))
 
+        public_tracks = [
+            {
+                "key": t["key"],
+                "language_code": t["language_code"],
+                "name": t["name"],
+                "is_auto_generated": t["is_auto_generated"],
+                "is_translatable": t["is_translatable"],
+            }
+            for t in normalized_tracks
+        ]
+
+        if tracks_only:
+            return {
+                "success": True,
+                "tracks_only": True,
+                "video_id": video_id,
+                "title": title,
+                "channel": channel_name,
+                "duration_sec": duration_sec,
+                "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+                "available_tracks": public_tracks,
+                "elapsed_sec": round(time.time() - t0, 2),
+            }
+
         # Select requested track or smart English default
         selected = None
         req_lang = (language or "").strip()
@@ -4358,9 +4383,17 @@ def fetch_video_transcript(
                 )
                 if r_ios.status_code == 200:
                     ios_tracks = ((r_ios.json().get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
-                    ios_match = next(
-                        (t for t in ios_tracks if str(t.get("languageCode") or "").lower() == selected["language_code"].lower()),
-                        ios_tracks[0] if ios_tracks else None,
+                    ios_match = (
+                        next(
+                            (
+                                t for t in ios_tracks
+                                if str(t.get("languageCode") or "").lower() == selected["language_code"].lower()
+                                and (str(t.get("kind") or "").lower() == "asr") == selected["is_auto_generated"]
+                            ),
+                            None,
+                        )
+                        or next((t for t in ios_tracks if str(t.get("languageCode") or "").lower() == selected["language_code"].lower()), None)
+                        or (ios_tracks[0] if ios_tracks else None)
                     )
                     if ios_match and ios_match.get("baseUrl"):
                         segments = _fetch_caption_segments_for_url(session, str(ios_match["baseUrl"]), ios_ua)
@@ -4377,9 +4410,17 @@ def fetch_video_transcript(
                     if m_pr:
                         pr = json.loads(m_pr.group(1))
                         w_tracks = ((pr.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
-                        w_match = next(
-                            (t for t in w_tracks if str(t.get("languageCode") or "").lower() == selected["language_code"].lower()),
-                            w_tracks[0] if w_tracks else None,
+                        w_match = (
+                            next(
+                                (
+                                    t for t in w_tracks
+                                    if str(t.get("languageCode") or "").lower() == selected["language_code"].lower()
+                                    and (str(t.get("kind") or "").lower() == "asr") == selected["is_auto_generated"]
+                                ),
+                                None,
+                            )
+                            or next((t for t in w_tracks if str(t.get("languageCode") or "").lower() == selected["language_code"].lower()), None)
+                            or (w_tracks[0] if w_tracks else None)
                         )
                         if w_match and w_match.get("baseUrl"):
                             w_ua = w_sess.headers.get("User-Agent", fetch_ua)
