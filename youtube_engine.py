@@ -8,6 +8,7 @@ Accurately extracts:
 """
 
 import base64
+import hashlib
 import html
 import json
 import os
@@ -4230,6 +4231,24 @@ def _fetch_caption_segments_for_url(sess: requests.Session, base_url: str, ua: s
     return []
 
 
+def _sapisid_auth_header(sess: requests.Session) -> dict:
+    """Build YouTube SAPISIDHASH Authorization headers from session cookies for InnerTube WEB/WEB_SAFARI."""
+    sapisid = ""
+    for c in sess.cookies:
+        if c.name in ("SAPISID", "__Secure-3PAPISID", "__Secure-1PAPISID") and c.value:
+            sapisid = str(c.value)
+            break
+    if not sapisid:
+        return {}
+    ts = str(int(time.time()))
+    sha = hashlib.sha1(f"{ts} {sapisid} https://www.youtube.com".encode("utf-8")).hexdigest()
+    return {
+        "Origin": "https://www.youtube.com",
+        "X-Origin": "https://www.youtube.com",
+        "Authorization": f"SAPISIDHASH {ts}_{sha}",
+    }
+
+
 def _extract_innertube_transcript_player(
     sess: requests.Session,
     video_id: str,
@@ -4237,18 +4256,22 @@ def _extract_innertube_transcript_player(
     ua: str,
     c_num: str,
     c_ver: str,
+    extra_headers: Optional[dict] = None,
 ) -> tuple[dict, list, list, str]:
     """Call YouTube InnerTube /player for a single client profile and return (meta, tracks, tlangs, play_status)."""
     try:
+        hdrs = {
+            "User-Agent": ua,
+            "Content-Type": "application/json",
+            "X-YouTube-Client-Name": c_num,
+            "X-YouTube-Client-Version": c_ver,
+        }
+        if extra_headers:
+            hdrs.update(extra_headers)
         r_p = sess.post(
             "https://www.youtube.com/youtubei/v1/player?key=AIzaSyAO_FJ2SlqAE4AqClSpNX8xydHGNeZaL0F",
             json={"context": {"client": client_cfg}, "videoId": video_id},
-            headers={
-                "User-Agent": ua,
-                "Content-Type": "application/json",
-                "X-YouTube-Client-Name": c_num,
-                "X-YouTube-Client-Version": c_ver,
-            },
+            headers=hdrs,
             timeout=12,
         )
         if r_p.status_code != 200:
@@ -4361,6 +4384,31 @@ def fetch_video_transcript(
                 has_cookies = cp_active is not None
                 diag_info["cookie_src"] = cp_active.name if cp_active else "none"
                 if has_cookies:
+                    auth_hdrs = _sapisid_auth_header(w_sess)
+                    if auth_hdrs:
+                        web_ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                        safari_ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/15.5 Safari/605.1.15"
+                        for ua_w, cver_w in [(web_ua, "2.20260708.00.00"), (safari_ua, "2.20260708.00.00")]:
+                            vd, trs, tls, ps = _extract_innertube_transcript_player(
+                                w_sess,
+                                video_id,
+                                {"clientName": "WEB", "clientVersion": cver_w, "hl": "en", "gl": "US"},
+                                ua_w,
+                                "1",
+                                cver_w,
+                                extra_headers={**auth_hdrs, "Referer": f"https://www.youtube.com/watch?v={video_id}"},
+                            )
+                            diag_info["web_auth_ps"] = ps
+                            _apply_vd(vd)
+                            if trs:
+                                caption_tracks = trs
+                                if tls and not translation_langs:
+                                    translation_langs = tls
+                                fetch_ua = ua_w
+                                session = w_sess
+                                break
+
+                if has_cookies and not caption_tracks:
                     tv_ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
                     vd, trs, tls, ps = _extract_innertube_transcript_player(
                         w_sess,
