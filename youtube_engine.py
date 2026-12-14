@@ -4067,11 +4067,12 @@ def fetch_video_transcript(
     video_id: str,
     language: Optional[str] = None,
     translate_to: Optional[str] = None,
+    max_words: Optional[int] = None,
 ) -> dict:
     """
-    Fast, 100% Free In-Memory YouTube Transcript & Subtitles Fetcher.
+    Fast In-Memory YouTube Transcript & Subtitles Fetcher.
     Uses InnerTube ANDROID /player + timedtext XML with Watch-HTML fallback.
-    Supports manual captions, auto-generated (ASR) captions, track selection & translation.
+    Supports manual captions, auto-generated (ASR) captions, track selection & bounded word limits.
     """
     t0 = time.time()
     android_ua = "com.google.android.youtube/20.10.38 (Linux; U; Android 14)"
@@ -4239,6 +4240,26 @@ def fetch_video_transcript(
                 "message": "Caption track was listed by YouTube, but returned empty transcript text.",
             }
 
+        total_segments_available = len(segments)
+        total_words_available = sum(len(s["text"].split()) for s in segments)
+        has_more = False
+        locked_words = 0
+
+        if max_words is not None and max_words > 0:
+            acc_segments = []
+            acc_words = 0
+            for seg in segments:
+                seg_w = len(seg["text"].split())
+                if acc_segments and (acc_words + seg_w > max_words):
+                    has_more = True
+                    break
+                acc_segments.append(seg)
+                acc_words += seg_w
+            if len(acc_segments) < len(segments):
+                has_more = True
+                segments = acc_segments
+                locked_words = max(0, total_words_available - acc_words)
+
         full_plain = " ".join(s["text"] for s in segments)
         word_count = len(full_plain.split()) if full_plain else 0
         t_langs_clean = []
@@ -4279,7 +4300,11 @@ def fetch_video_transcript(
             "available_tracks": public_tracks,
             "translation_languages": t_langs_clean,
             "total_segments": len(segments),
+            "total_segments_available": total_segments_available,
             "word_count": word_count,
+            "total_words_available": total_words_available,
+            "has_more": has_more,
+            "locked_words": locked_words,
             "char_count": len(full_plain),
             "elapsed_sec": round(time.time() - t0, 2),
             "segments": segments,

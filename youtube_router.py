@@ -166,6 +166,7 @@ class FetchTranscriptRequest(BaseModel):
     url: str
     language: Optional[str] = None
     translate_to: Optional[str] = None
+    max_words: Optional[int] = None
 
 class ChannelStreamsRequest(BaseModel):
     channel_url: str
@@ -525,11 +526,11 @@ def fetch_comments_endpoint(
 @router.post("/fetch-transcript")
 def fetch_transcript_endpoint(
     req: FetchTranscriptRequest,
-    ticket: Optional[dict] = Depends(require_public_or_extract_ticket),
+    ticket: Optional[dict] = Depends(require_extract_ticket),
 ):
     """
-    100% Free Unlimited YouTube Video & Shorts Transcript / Subtitles Extractor.
-    Supports manual captions, auto-generated (ASR) captions, language switching & translation.
+    Metred YouTube Video & Shorts Transcript / Subtitles Extractor.
+    Protected by signed extract ticket with optional word budget enforcement.
     """
     url = (req.url or "").strip()
     if not url:
@@ -537,10 +538,15 @@ def fetch_transcript_endpoint(
     vid = extract_video_id(url)
     if not vid or len(vid) != 11:
         raise HTTPException(status_code=400, detail="Invalid YouTube Video or Shorts URL / ID.")
+    max_w = min(max(1, req.max_words), 500000) if req.max_words and req.max_words > 0 else None
+    ticket_max = int(ticket.get("maxItems") or 0) if ticket else 0
+    if ticket_max > 0:
+        max_w = min(max_w, ticket_max) if max_w else ticket_max
     return fetch_video_transcript(
         vid,
         language=req.language,
         translate_to=req.translate_to,
+        max_words=max_w,
     )
 
 
