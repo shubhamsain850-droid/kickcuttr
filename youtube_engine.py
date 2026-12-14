@@ -4063,6 +4063,115 @@ def _parse_timedtext_xml(xml_text: str) -> list[dict]:
     return segments
 
 
+def _vtt_ts_to_ms(ts_str: str) -> int:
+    """Convert WebVTT timestamp HH:MM:SS.mmm or MM:SS.mmm into integer milliseconds."""
+    clean = ts_str.strip().replace(",", ".")
+    parts = clean.split(":")
+    try:
+        if len(parts) == 3:
+            h, m, s = int(parts[0]), int(parts[1]), float(parts[2])
+            return max(0, int(round((h * 3600 + m * 60 + s) * 1000)))
+        if len(parts) == 2:
+            m, s = int(parts[0]), float(parts[1])
+            return max(0, int(round((m * 60 + s) * 1000)))
+    except Exception:
+        pass
+    return 0
+
+
+def _parse_vtt_text(vtt_text: str) -> list[dict]:
+    """Parse WebVTT subtitle text cleanly while collapsing YouTube ASR rolling line duplicates."""
+    if not vtt_text or "-->" not in vtt_text:
+        return []
+    blocks = re.split(r'\r?\n\r?\n+', vtt_text.strip())
+    raw_items: list[tuple[int, int, str]] = []
+    seen_texts_tail = ""
+
+    for blk in blocks:
+        lines = [ln.strip() for ln in blk.splitlines() if ln.strip()]
+        ts_idx = -1
+        for i, ln in enumerate(lines):
+            if "-->" in ln:
+                ts_idx = i
+                break
+        if ts_idx < 0:
+            continue
+
+        ts_line = lines[ts_idx]
+        m_ts = re.match(r'^(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})\s+-->\s+(\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3})', ts_line)
+        if not m_ts:
+            continue
+        start_ms = _vtt_ts_to_ms(m_ts.group(1))
+        end_ms = _vtt_ts_to_ms(m_ts.group(2))
+
+        cue_lines = []
+        for ln in lines[ts_idx + 1:]:
+            plain = html.unescape(re.sub(r'<[^>]+>', '', ln))
+            plain = re.sub(r'\s+', ' ', plain).strip()
+            if plain and plain != seen_texts_tail:
+                cue_lines.append(plain)
+        txt = re.sub(r'\s+', ' ', " ".join(cue_lines)).strip()
+        if not txt or txt == seen_texts_tail:
+            continue
+        seen_texts_tail = txt
+        dur_ms = max(0, end_ms - start_ms)
+        raw_items.append((start_ms, dur_ms, txt))
+
+    segments = []
+    total_raw = len(raw_items)
+    for i, (start_ms, dur_ms, text) in enumerate(raw_items):
+        raw_end = start_ms + (dur_ms if dur_ms > 0 else 3000)
+        if i + 1 < total_raw and raw_items[i + 1][0] > start_ms:
+            end_ms = min(raw_end, raw_items[i + 1][0])
+            if end_ms <= start_ms:
+                end_ms = raw_end
+        else:
+            end_ms = raw_end
+        total_s = start_ms // 1000
+        mm, ss = divmod(total_s, 60)
+        hh, mm = divmod(mm, 60)
+        ts_label = f"{hh}:{mm:02d}:{ss:02d}" if hh > 0 else f"{mm}:{ss:02d}"
+        segments.append({
+            "idx": i + 1,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "duration_ms": max(1, end_ms - start_ms),
+            "start_sec": round(start_ms / 1000.0, 2),
+            "timestamp": ts_label,
+            "text": text,
+        })
+    return segments
+
+
+def _fetch_caption_segments_for_url(sess: requests.Session, base_url: str, ua: str) -> list[dict]:
+    """Try raw timedtext URL, fmt-stripped plain XML URL, and VTT fallback until non-empty segments return."""
+    if not base_url:
+        return []
+    base_no_fmt = re.sub(r'([?&])fmt=[^&]*(&?)', lambda m: m.group(1) if m.group(2) else '', base_url).rstrip('?&')
+    sep = "&" if "?" in base_no_fmt else "?"
+    vtt_url = f"{base_no_fmt}{sep}fmt=vtt"
+    candidates = [
+        (base_url, "xml"),
+        (base_no_fmt, "xml"),
+        (vtt_url, "vtt"),
+    ]
+    seen_u = set()
+    for url_try, kind in candidates:
+        if not url_try or url_try in seen_u:
+            continue
+        seen_u.add(url_try)
+        try:
+            r_c = sess.get(url_try, headers={"User-Agent": ua}, timeout=12)
+            if r_c.status_code != 200 or not r_c.text or not r_c.text.strip():
+                continue
+            segs = _parse_vtt_text(r_c.text) if kind == "vtt" else _parse_timedtext_xml(r_c.text)
+            if segs:
+                return segs
+        except Exception:
+            continue
+    return []
+
+
 def fetch_video_transcript(
     video_id: str,
     language: Optional[str] = None,
@@ -4221,14 +4330,106 @@ def fetch_video_transcript(
             target_url = urllib.parse.urlunparse(parsed_u._replace(query=new_query))
             applied_tlang = req_tlang
 
-        r_cap = session.get(target_url, headers={"User-Agent": fetch_ua}, timeout=12)
-        segments = _parse_timedtext_xml(r_cap.text) if r_cap.status_code == 200 else []
+        segments = _fetch_caption_segments_for_url(session, target_url, fetch_ua)
         if not segments and applied_tlang:
-            # Retry base language without translation if YouTube blocked translated XML
-            r_cap_fb = session.get(selected["base_url"], headers={"User-Agent": fetch_ua}, timeout=12)
-            if r_cap_fb.status_code == 200:
-                segments = _parse_timedtext_xml(r_cap_fb.text)
+            segments = _fetch_caption_segments_for_url(session, selected["base_url"], fetch_ua)
+            if segments:
                 applied_tlang = ""
+
+        # Tier 2 Fallback: Try IOS InnerTube /player (returns clean non-srv3 XML on datacenter IPs)
+        if not segments:
+            ios_ua = "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 17_5_1 like Mac OS X)"
+            try:
+                r_ios = session.post(
+                    "https://www.youtube.com/youtubei/v1/player",
+                    json={
+                        "context": {
+                            "client": {
+                                "clientName": "IOS",
+                                "clientVersion": "20.10.4",
+                                "hl": "en",
+                                "gl": "US",
+                            }
+                        },
+                        "videoId": video_id,
+                    },
+                    headers={"User-Agent": ios_ua, "Content-Type": "application/json"},
+                    timeout=12,
+                )
+                if r_ios.status_code == 200:
+                    ios_tracks = ((r_ios.json().get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
+                    ios_match = next(
+                        (t for t in ios_tracks if str(t.get("languageCode") or "").lower() == selected["language_code"].lower()),
+                        ios_tracks[0] if ios_tracks else None,
+                    )
+                    if ios_match and ios_match.get("baseUrl"):
+                        segments = _fetch_caption_segments_for_url(session, str(ios_match["baseUrl"]), ios_ua)
+            except Exception:
+                pass
+
+        # Tier 3 Fallback: Cookies-backed Watch HTML player response (bypasses datacenter PoT blocks)
+        if not segments:
+            w_sess = _create_youtube_comments_session()
+            try:
+                rw = w_sess.get(f"https://www.youtube.com/watch?v={video_id}", timeout=12)
+                if rw.status_code == 200:
+                    m_pr = re.search(r'ytInitialPlayerResponse\s*=\s*(\{.+?\});\s*(?:var\s|</script>)', rw.text, re.S)
+                    if m_pr:
+                        pr = json.loads(m_pr.group(1))
+                        w_tracks = ((pr.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}).get("captionTracks") or []
+                        w_match = next(
+                            (t for t in w_tracks if str(t.get("languageCode") or "").lower() == selected["language_code"].lower()),
+                            w_tracks[0] if w_tracks else None,
+                        )
+                        if w_match and w_match.get("baseUrl"):
+                            w_ua = w_sess.headers.get("User-Agent", fetch_ua)
+                            segments = _fetch_caption_segments_for_url(w_sess, str(w_match["baseUrl"]), w_ua)
+            except Exception:
+                pass
+            finally:
+                try:
+                    w_sess.close()
+                except Exception:
+                    pass
+
+        # Tier 4 Fallback: yt-dlp in-memory subtitle download (handles signed/cookie tracks on Render)
+        if not segments:
+            try:
+                import yt_dlp
+                ydl_opts = {
+                    "skip_download": True,
+                    "quiet": True,
+                    "no_warnings": True,
+                    "writesubtitles": True,
+                    "writeautomaticsub": True,
+                }
+                for cp in [Path("cookies.txt"), Path(__file__).parent / "cookies.txt", Path("/tmp/cookies.txt")]:
+                    if cp.exists() and cp.stat().st_size > 100:
+                        ydl_opts["cookiefile"] = str(cp.resolve())
+                        break
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
+                    subs_dict = info.get("subtitles") or {}
+                    auto_dict = info.get("automatic_captions") or {}
+                    lang_lc = selected["language_code"]
+                    pool_tracks = (
+                        (auto_dict.get(lang_lc) if selected["is_auto_generated"] else subs_dict.get(lang_lc))
+                        or subs_dict.get(lang_lc)
+                        or auto_dict.get(lang_lc)
+                        or next(iter(subs_dict.values()), [])
+                        or next(iter(auto_dict.values()), [])
+                    )
+                    for pref_ext in ("srv1", "srv3", "ttml", "vtt"):
+                        ent = next((x for x in pool_tracks if x.get("ext") == pref_ext and x.get("url")), None)
+                        if not ent:
+                            continue
+                        raw_sub = ydl.urlopen(ent["url"]).read().decode("utf-8", errors="replace")
+                        parsed = _parse_vtt_text(raw_sub) if pref_ext == "vtt" else _parse_timedtext_xml(raw_sub)
+                        if parsed:
+                            segments = parsed
+                            break
+            except Exception:
+                pass
 
         if not segments:
             return {
