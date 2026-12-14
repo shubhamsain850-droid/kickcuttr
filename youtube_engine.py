@@ -8,8 +8,10 @@ Accurately extracts:
 """
 
 import base64
+import html
 import json
 import os
+import xml.etree.ElementTree as ET
 try:
     import orjson as _orjson
 except ImportError:
@@ -3984,6 +3986,313 @@ def get_socialblade_channel_analytics(channel_input: str) -> dict:
             "subs": chart_subs
         }
     }
+
+
+# ─────────────────────────────────────────────
+# YOUTUBE VIDEO TRANSCRIPT & SUBTITLES ENGINE
+# ─────────────────────────────────────────────
+
+def _caption_track_label(track: dict) -> str:
+    name_obj = track.get("name") or {}
+    if isinstance(name_obj, dict):
+        if name_obj.get("simpleText"):
+            return str(name_obj["simpleText"]).strip()
+        runs = name_obj.get("runs") or []
+        if runs:
+            return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)).strip()
+    return str(track.get("languageCode") or "Unknown").strip()
+
+
+def _parse_timedtext_xml(xml_text: str) -> list[dict]:
+    """Parse YouTube timedtext XML (manual <text> or srv3/format=3 <p>) into non-overlapping segments."""
+    if not xml_text or "<" not in xml_text:
+        return []
+    try:
+        root = ET.fromstring(xml_text.strip())
+    except Exception:
+        return []
+
+    raw_items = []
+    nodes = root.findall(".//p")
+    if not nodes:
+        nodes = root.findall(".//text")
+    for node in nodes:
+        raw_txt = html.unescape("".join(node.itertext()))
+        clean_txt = re.sub(r'\s+', ' ', raw_txt).strip()
+        if not clean_txt:
+            continue
+        if "t" in node.attrib:
+            try:
+                start_ms = max(0, int(float(node.attrib.get("t", "0"))))
+            except Exception:
+                start_ms = 0
+            try:
+                dur_ms = max(0, int(float(node.attrib.get("d", "0"))))
+            except Exception:
+                dur_ms = 0
+        else:
+            try:
+                start_ms = max(0, int(round(float(node.attrib.get("start", "0")) * 1000)))
+            except Exception:
+                start_ms = 0
+            try:
+                dur_ms = max(0, int(round(float(node.attrib.get("dur", "0")) * 1000)))
+            except Exception:
+                dur_ms = 0
+        raw_items.append((start_ms, dur_ms, clean_txt))
+
+    segments = []
+    total_raw = len(raw_items)
+    for i, (start_ms, dur_ms, text) in enumerate(raw_items):
+        raw_end = start_ms + (dur_ms if dur_ms > 0 else 3000)
+        if i + 1 < total_raw and raw_items[i + 1][0] > start_ms:
+            end_ms = min(raw_end, raw_items[i + 1][0])
+            if end_ms <= start_ms:
+                end_ms = raw_end
+        else:
+            end_ms = raw_end
+        segments.append({
+            "idx": i + 1,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "duration_ms": max(1, end_ms - start_ms),
+            "start_sec": round(start_ms / 1000.0, 2),
+            "timestamp": _format_offset_ms(start_ms) or "0:00",
+            "text": text,
+        })
+    return segments
+
+
+def fetch_video_transcript(
+    video_id: str,
+    language: Optional[str] = None,
+    translate_to: Optional[str] = None,
+) -> dict:
+    """
+    Fast, 100% Free In-Memory YouTube Transcript & Subtitles Fetcher.
+    Uses InnerTube ANDROID /player + timedtext XML with Watch-HTML fallback.
+    Supports manual captions, auto-generated (ASR) captions, track selection & translation.
+    """
+    t0 = time.time()
+    android_ua = "com.google.android.youtube/20.10.38 (Linux; U; Android 14)"
+    session = requests.Session()
+    session.cookies.set("SOCS", "CAESEwgDEgk2ODQzMjY3OTgaAmVuIAEaBgiA_LyaBg", domain=".youtube.com")
+    session.cookies.set("CONSENT", "YES+cb", domain=".youtube.com")
+
+    title = f"Video [{video_id}]"
+    channel_name = "YouTube Creator"
+    duration_sec = 0
+    caption_tracks = []
+    translation_langs = []
+    fetch_ua = android_ua
+
+    try:
+        # 1. Primary path: InnerTube ANDROID /player (clean timedtext XML without PoT blocks)
+        try:
+            r_and = session.post(
+                "https://www.youtube.com/youtubei/v1/player",
+                json={
+                    "context": {
+                        "client": {
+                            "clientName": "ANDROID",
+                            "clientVersion": "20.10.38",
+                            "androidSdkVersion": 34,
+                            "hl": "en",
+                            "gl": "US",
+                        }
+                    },
+                    "videoId": video_id,
+                },
+                headers={"User-Agent": android_ua, "Content-Type": "application/json"},
+                timeout=12,
+            )
+            if r_and.status_code == 200:
+                p_data = r_and.json()
+                vd = p_data.get("videoDetails") or {}
+                if vd.get("title"):
+                    title = str(vd["title"]).strip()
+                if vd.get("author"):
+                    channel_name = str(vd["author"]).strip()
+                if vd.get("lengthSeconds"):
+                    try:
+                        duration_sec = int(vd["lengthSeconds"])
+                    except Exception:
+                        pass
+                cap_ren = (p_data.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
+                caption_tracks = cap_ren.get("captionTracks") or []
+                translation_langs = cap_ren.get("translationLanguages") or []
+        except Exception:
+            pass
+
+        # 2. Fallback: Watch page ytInitialPlayerResponse if ANDROID returned no tracks
+        if not caption_tracks:
+            w_sess = _create_youtube_comments_session()
+            try:
+                rw = w_sess.get(f"https://www.youtube.com/watch?v={video_id}", timeout=12)
+                if rw.status_code == 200:
+                    m_pr = re.search(r'ytInitialPlayerResponse\s*=\s*(\{.+?\});\s*(?:var\s|</script>)', rw.text, re.S)
+                    if m_pr:
+                        try:
+                            pr = json.loads(m_pr.group(1))
+                            vd = pr.get("videoDetails") or {}
+                            if vd.get("title"):
+                                title = str(vd["title"]).strip()
+                            if vd.get("author"):
+                                channel_name = str(vd["author"]).strip()
+                            if vd.get("lengthSeconds"):
+                                duration_sec = int(vd["lengthSeconds"])
+                            cap_ren = (pr.get("captions") or {}).get("playerCaptionsTracklistRenderer") or {}
+                            caption_tracks = cap_ren.get("captionTracks") or []
+                            if not translation_langs:
+                                translation_langs = cap_ren.get("translationLanguages") or []
+                            if caption_tracks:
+                                fetch_ua = w_sess.headers.get("User-Agent", fetch_ua)
+                                session = w_sess
+                        except Exception:
+                            pass
+            finally:
+                if session is not w_sess:
+                    try:
+                        w_sess.close()
+                    except Exception:
+                        pass
+
+        if not caption_tracks:
+            return {
+                "success": False,
+                "error": "NO_CAPTIONS_AVAILABLE",
+                "video_id": video_id,
+                "title": title,
+                "channel": channel_name,
+                "message": "No captions or auto-generated transcript were found for this video on YouTube.",
+            }
+
+        # Normalize & sort caption tracks (manual tracks first, then auto-generated)
+        normalized_tracks = []
+        seen_track_keys = set()
+        for tr in caption_tracks:
+            base_url = str(tr.get("baseUrl") or "").strip()
+            lang_code = str(tr.get("languageCode") or "").strip()
+            if not base_url or not lang_code:
+                continue
+            is_asr = str(tr.get("kind") or "").lower() == "asr"
+            t_key = f"{lang_code}:{'asr' if is_asr else 'manual'}"
+            if t_key in seen_track_keys:
+                continue
+            seen_track_keys.add(t_key)
+            normalized_tracks.append({
+                "key": t_key,
+                "language_code": lang_code,
+                "name": _caption_track_label(tr),
+                "is_auto_generated": is_asr,
+                "is_translatable": bool(tr.get("isTranslatable")),
+                "base_url": base_url,
+            })
+
+        normalized_tracks.sort(key=lambda x: (x["is_auto_generated"], x["language_code"] != "en", x["name"].lower()))
+
+        # Select requested track or smart English default
+        selected = None
+        req_lang = (language or "").strip()
+        if req_lang:
+            selected = next((t for t in normalized_tracks if t["key"].lower() == req_lang.lower()), None)
+            if not selected:
+                selected = next((t for t in normalized_tracks if t["language_code"].lower() == req_lang.lower()), None)
+            if not selected:
+                base_lang = req_lang.split("-")[0].split(":")[0].lower()
+                selected = next((t for t in normalized_tracks if t["language_code"].split("-")[0].lower() == base_lang), None)
+        if not selected:
+            selected = (
+                next((t for t in normalized_tracks if t["language_code"].lower() == "en" and not t["is_auto_generated"]), None)
+                or next((t for t in normalized_tracks if t["language_code"].lower().startswith("en") and not t["is_auto_generated"]), None)
+                or next((t for t in normalized_tracks if t["language_code"].lower().startswith("en")), None)
+                or normalized_tracks[0]
+            )
+
+        target_url = selected["base_url"]
+        req_tlang = (translate_to or "").strip()
+        applied_tlang = ""
+        if req_tlang and req_tlang.lower() != selected["language_code"].lower():
+            parsed_u = urllib.parse.urlparse(target_url)
+            q_params = urllib.parse.parse_qs(parsed_u.query, keep_blank_values=True)
+            q_params["tlang"] = [req_tlang]
+            new_query = urllib.parse.urlencode(q_params, doseq=True)
+            target_url = urllib.parse.urlunparse(parsed_u._replace(query=new_query))
+            applied_tlang = req_tlang
+
+        r_cap = session.get(target_url, headers={"User-Agent": fetch_ua}, timeout=12)
+        segments = _parse_timedtext_xml(r_cap.text) if r_cap.status_code == 200 else []
+        if not segments and applied_tlang:
+            # Retry base language without translation if YouTube blocked translated XML
+            r_cap_fb = session.get(selected["base_url"], headers={"User-Agent": fetch_ua}, timeout=12)
+            if r_cap_fb.status_code == 200:
+                segments = _parse_timedtext_xml(r_cap_fb.text)
+                applied_tlang = ""
+
+        if not segments:
+            return {
+                "success": False,
+                "error": "TRANSCRIPT_PARSE_EMPTY",
+                "video_id": video_id,
+                "title": title,
+                "channel": channel_name,
+                "message": "Caption track was listed by YouTube, but returned empty transcript text.",
+            }
+
+        full_plain = " ".join(s["text"] for s in segments)
+        word_count = len(full_plain.split()) if full_plain else 0
+        t_langs_clean = []
+        seen_tl = set()
+        for tl in translation_langs:
+            lc = str(tl.get("languageCode") or "").strip()
+            ln_obj = tl.get("languageName") or {}
+            lname = str(ln_obj.get("simpleText") or "").strip()
+            if not lname and ln_obj.get("runs"):
+                lname = "".join(str(x.get("text") or "") for x in ln_obj["runs"] if isinstance(x, dict)).strip()
+            if lc and lc not in seen_tl:
+                seen_tl.add(lc)
+                t_langs_clean.append({"language_code": lc, "name": lname or lc})
+
+        public_tracks = [
+            {
+                "key": t["key"],
+                "language_code": t["language_code"],
+                "name": t["name"],
+                "is_auto_generated": t["is_auto_generated"],
+                "is_translatable": t["is_translatable"],
+            }
+            for t in normalized_tracks
+        ]
+
+        return {
+            "success": True,
+            "video_id": video_id,
+            "title": title,
+            "channel": channel_name,
+            "duration_sec": duration_sec,
+            "thumbnail": f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg",
+            "selected_track_key": selected["key"],
+            "selected_language": selected["language_code"],
+            "selected_language_name": selected["name"],
+            "is_auto_generated": selected["is_auto_generated"],
+            "translated_to": applied_tlang,
+            "available_tracks": public_tracks,
+            "translation_languages": t_langs_clean,
+            "total_segments": len(segments),
+            "word_count": word_count,
+            "char_count": len(full_plain),
+            "elapsed_sec": round(time.time() - t0, 2),
+            "segments": segments,
+        }
+    except Exception as e:
+        print(f"[Transcript Error] {video_id}: {e}")
+        return {"success": False, "error": str(e), "video_id": video_id}
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
 
 
 

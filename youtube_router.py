@@ -31,6 +31,7 @@ from youtube_engine import (
     fetch_innertube_stream_data,
     fetch_video_comments,
     fetch_community_post_comments,
+    fetch_video_transcript,
     get_video_metadata,
     get_channel_metadata,
     search_youtube_channels,
@@ -160,6 +161,11 @@ class FetchCommentsRequest(BaseModel):
     max_comments: Optional[int] = 300
     continuation_token: Optional[str] = None
     include_replies: Optional[bool] = False
+
+class FetchTranscriptRequest(BaseModel):
+    url: str
+    language: Optional[str] = None
+    translate_to: Optional[str] = None
 
 class ChannelStreamsRequest(BaseModel):
     channel_url: str
@@ -513,6 +519,28 @@ def fetch_comments_endpoint(
         max_comments=max_c,
         continuation_token=req.continuation_token,
         include_replies=bool(req.include_replies),
+    )
+
+
+@router.post("/fetch-transcript")
+def fetch_transcript_endpoint(
+    req: FetchTranscriptRequest,
+    ticket: Optional[dict] = Depends(require_public_or_extract_ticket),
+):
+    """
+    100% Free Unlimited YouTube Video & Shorts Transcript / Subtitles Extractor.
+    Supports manual captions, auto-generated (ASR) captions, language switching & translation.
+    """
+    url = (req.url or "").strip()
+    if not url:
+        raise HTTPException(status_code=400, detail="YouTube Video or Shorts URL is required.")
+    vid = extract_video_id(url)
+    if not vid or len(vid) != 11:
+        raise HTTPException(status_code=400, detail="Invalid YouTube Video or Shorts URL / ID.")
+    return fetch_video_transcript(
+        vid,
+        language=req.language,
+        translate_to=req.translate_to,
     )
 
 
