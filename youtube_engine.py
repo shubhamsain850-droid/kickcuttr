@@ -2658,8 +2658,13 @@ def _fetch_single_thread_replies(
 ) -> tuple[str, list[dict]]:
     """Fetch bounded reply rows for a single parent comment thread using thread-local HTTP session."""
     sess = requests.Session()
+    proxies = _get_youtube_proxies()
+    if proxies:
+        sess.proxies.update(proxies)
+    sess.cookies.set("SOCS", "CAESEwgDEgk2ODQzMjY3OTgaAmVuIAEaBgiA_LyaBg", domain=".youtube.com")
+    sess.cookies.set("CONSENT", "YES+cb", domain=".youtube.com")
     sess.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9",
     })
     for ck, cv in (base_cookies or {}).items():
@@ -2683,7 +2688,7 @@ def _fetch_single_thread_replies(
                     "context": {"client": {"clientName": "WEB", "clientVersion": client_version}},
                     "continuation": cur_tok,
                 },
-                timeout=8,
+                timeout=12,
             )
             if r_rep.status_code != 200:
                 break
@@ -2732,7 +2737,7 @@ def _fetch_page_replies_map(
     if not targets:
         return {}
 
-    per_thread_cap = min(40, max(5, remaining_budget))
+    per_thread_cap = min(100, max(5, remaining_budget))
     targets = targets[:min(len(targets), max(1, remaining_budget))]
     base_cookies = {}
     try:
@@ -2753,7 +2758,7 @@ def _fetch_page_replies_map(
                 item_id,
                 base_cookies,
                 per_thread_cap,
-                3,
+                5,
             )
             for pid, rtok in targets
         ]
