@@ -203,6 +203,37 @@ def extract_video_id(url_or_id: str) -> str:
     return m.group(1) if m else url
 
 
+def extract_playlist_id(url_or_id: str) -> str:
+    """Extract clean YouTube playlist ID (?list=PL..., UU..., OLAK..., etc.)."""
+    raw = (url_or_id or "").strip()
+    if not raw:
+        return ""
+    m = re.search(r'(?:\?|&)list=([0-9A-Za-z_-]{12,80})', raw)
+    if m:
+        return m.group(1)
+    if re.match(r'^(?:PL|UU|OL|FL|RD)[0-9A-Za-z_-]{10,78}$', raw):
+        return raw
+    return ""
+
+
+def extract_comment_target(url_or_id: str) -> tuple[str, str]:
+    """Identify whether input is a YouTube Community Post ID or a standard Video/Shorts ID."""
+    raw = (url_or_id or "").strip()
+    if not raw:
+        return "", ""
+    m_post = re.search(r'(?:/post/|(?:\?|&)lb=|^(?:https?://)?)(Ugk[0-9A-Za-z_-]{20,50})', raw)
+    if not m_post:
+        m_post = re.search(r'\b(Ugk[0-9A-Za-z_-]{20,50})\b', raw)
+    if m_post:
+        return m_post.group(1), "community_post"
+    if re.search(r'youtube\.com/(?:@[^/]+|channel/[^/]+|c/[^/]+)/(?:posts|community)(?:[/?#]|$)', raw, re.I):
+        return "", "channel_posts_tab"
+    vid = extract_video_id(raw)
+    if vid and len(vid) == 11:
+        return vid, "video"
+    return "", ""
+
+
 def _format_offset_ms(video_offset_time) -> str:
     """Format replayChatItemAction.videoOffsetTimeMsec cleanly (including negative pre-stream offsets)."""
     if video_offset_time is None or video_offset_time == "":
@@ -562,7 +593,7 @@ def parse_chat_json_lines(json_lines, video_id: str = "") -> dict:
     superchats.sort(key=lambda x: _offset_to_seconds(x.get("time", "")))
 
     gross_inr = round(total_sc_inr + total_jewels_inr + total_mem_inr, 2)
-    net_inr = round(gross_inr * 0.70, 2)
+    net_inr = round((total_sc_inr + total_mem_inr) * 0.70 + total_jewels_inr, 2)
 
     return {
         "stream_id": video_id,
@@ -1226,6 +1257,151 @@ def get_channel_streams(channel_url: str, from_date: Optional[str] = None, to_da
     except Exception as e:
         print(f"Error fetching channel streams via yt-dlp: {e}")
         return []
+
+
+def get_playlist_videos(playlist_url_or_id: str, max_results: Optional[int] = 200) -> dict:
+    """
+    Fetch all public video/stream items from a YouTube Playlist (?list=...) cleanly.
+    Primary: Fast InnerTube ytInitialData + /browse continuation.
+    Fallback: yt-dlp --flat-playlist.
+    """
+    pid = extract_playlist_id(playlist_url_or_id)
+    if not pid:
+        return {"success": False, "error": "Invalid YouTube Playlist URL or Playlist ID (?list=...)."}
+
+    cap = min(max(1, int(max_results or 200)), 500)
+    pl_url = f"https://www.youtube.com/playlist?list={pid}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.youtube.com/",
+    }
+    videos: list[dict] = []
+    seen_ids: set[str] = set()
+    pl_title = f"Playlist [{pid}]"
+
+    try:
+        pl_session = requests.Session()
+        pl_session.headers.update(headers)
+        resp = pl_session.get(pl_url, cookies={"CONSENT": "YES+cb.20210328-17-p0.en+FX+999"}, timeout=12)
+        if resp.status_code == 200:
+            html = resp.text
+            api_key_m = re.search(r'"INNERTUBE_API_KEY":"([^"]+)"', html)
+            api_key = api_key_m.group(1) if api_key_m else ""
+            init_m = re.search(r'var ytInitialData\s*=\s*(\{.*?\});\s*</script>', html, re.S)
+            if not init_m:
+                init_m = re.search(r'window\["ytInitialData"\]\s*=\s*(\{.*?\});', html, re.S)
+
+            if init_m:
+                data = json.loads(init_m.group(1))
+                header_meta = data.get("metadata", {}).get("playlistMetadataRenderer", {})
+                if header_meta.get("title"):
+                    pl_title = str(header_meta["title"]).strip()
+
+                continuation_token = None
+
+                def collect_playlist_items(node):
+                    nonlocal continuation_token
+                    if isinstance(node, dict):
+                        if "playlistVideoRenderer" in node:
+                            pvr = node["playlistVideoRenderer"]
+                            vid = str(pvr.get("videoId") or "").strip()
+                            if vid and len(vid) == 11 and vid not in seen_ids:
+                                seen_ids.add(vid)
+                                title = extract_text_field(pvr.get("title", {})) or f"Video [{vid}]"
+                                author = extract_text_field(pvr.get("shortBylineText", {})) or ""
+                                length = extract_text_field(pvr.get("lengthText", {})) or ""
+                                videos.append({
+                                    "id": vid,
+                                    "url": f"https://www.youtube.com/watch?v={vid}",
+                                    "title": title,
+                                    "author": author,
+                                    "duration": length,
+                                })
+                        elif "continuationItemRenderer" in node:
+                            cmd = (
+                                node["continuationItemRenderer"]
+                                .get("continuationEndpoint", {})
+                                .get("continuationCommand", {})
+                            )
+                            tok = cmd.get("token")
+                            if tok:
+                                continuation_token = tok
+                        for v in node.values():
+                            if len(videos) >= cap:
+                                break
+                            collect_playlist_items(v)
+                    elif isinstance(node, list):
+                        for x in node:
+                            if len(videos) >= cap:
+                                break
+                            collect_playlist_items(x)
+
+                collect_playlist_items(data)
+
+                pages = 1
+                while continuation_token and len(videos) < cap and pages < 12 and api_key:
+                    cur_tok = continuation_token
+                    continuation_token = None
+                    try:
+                        c_resp = pl_session.post(
+                            f"https://www.youtube.com/youtubei/v1/browse?key={api_key}",
+                            json={
+                                "context": {"client": {"clientName": "WEB", "clientVersion": "2.20240101.00.00"}},
+                                "continuation": cur_tok,
+                            },
+                            timeout=10,
+                        )
+                        if c_resp.status_code != 200:
+                            break
+                        c_data = c_resp.json()
+                        before = len(videos)
+                        collect_playlist_items(c_data)
+                        if len(videos) == before:
+                            break
+                        pages += 1
+                    except Exception:
+                        break
+    except Exception as pl_err:
+        print(f"InnerTube playlist extract notice: {pl_err}")
+
+    if not videos:
+        try:
+            cmd = ["yt-dlp"] + get_cookie_arg() + [
+                "--flat-playlist",
+                "--print", "%(id)s\t%(title)s\t%(channel)s",
+                pl_url,
+            ]
+            if cap > 0:
+                cmd.extend(["--playlist-end", str(cap)])
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=60)
+            for line in (res.stdout or "").splitlines():
+                parts = line.split("\t")
+                vid = parts[0].strip() if parts else ""
+                if re.match(r'^[A-Za-z0-9_-]{11}$', vid) and vid not in seen_ids:
+                    seen_ids.add(vid)
+                    videos.append({
+                        "id": vid,
+                        "url": f"https://www.youtube.com/watch?v={vid}",
+                        "title": parts[1].strip() if len(parts) > 1 and parts[1].strip() else f"Video [{vid}]",
+                        "author": parts[2].strip() if len(parts) > 2 else "",
+                        "duration": "",
+                    })
+                    if len(videos) >= cap:
+                        break
+        except Exception as ytdlp_err:
+            print(f"yt-dlp playlist fallback error: {ytdlp_err}")
+
+    if not videos:
+        return {"success": False, "playlist_id": pid, "error": "No public videos found in this playlist (playlist may be private or empty)."}
+
+    return {
+        "success": True,
+        "playlist_id": pid,
+        "title": pl_title,
+        "count": len(videos),
+        "videos": videos,
+    }
 
 
 # ─────────────────────────────────────────────
@@ -2272,6 +2448,348 @@ def fetch_innertube_stream_data(
 # ─────────────────────────────────────────────
 # DIRECT VIDEO COMMENTS FETCHER (Uploaded & Saved Videos)
 # ─────────────────────────────────────────────
+
+def _create_youtube_comments_session() -> requests.Session:
+    """Create a hardened requests Session with optional cookies for public comment fetching."""
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    for p in [Path("cookies.txt"), Path(__file__).parent / "cookies.txt", Path("/tmp/cookies.txt")]:
+        if p.exists() and p.stat().st_size > 100:
+            try:
+                cj = http.cookiejar.MozillaCookieJar(str(p.resolve()))
+                cj.load(ignore_discard=True, ignore_expires=True)
+                session.cookies.update(cj)
+                break
+            except Exception:
+                pass
+    return session
+
+
+def _extract_next_continuation_token(endpoints: list) -> Optional[str]:
+    """Read only top-level continuationItemRenderer tokens from InnerTube response endpoints."""
+    for ep in endpoints or []:
+        for k in ["reloadContinuationItemsCommand", "appendContinuationItemsAction"]:
+            if k in ep:
+                for ci in ep[k].get("continuationItems", []):
+                    if "continuationItemRenderer" in ci:
+                        cir = ci["continuationItemRenderer"]
+                        cmd = cir.get("continuationEndpoint", {}).get("continuationCommand", {})
+                        if "token" in cmd:
+                            return cmd["token"]
+                        elif "continuation" in cir.get("continuationEndpoint", {}):
+                            return cir["continuationEndpoint"]["continuation"]
+    return None
+
+
+def _parse_comment_entity_payloads(mutations: list, pages: int, item_id: str) -> list[dict]:
+    """Normalize InnerTube commentEntityPayload mutations into standard comment dictionaries."""
+    page_comments = []
+    page_seen = set()
+    for mut in mutations or []:
+        p_mut = mut.get("payload", {})
+        if "commentEntityPayload" in p_mut:
+            cep = p_mut["commentEntityPayload"]
+            props = cep.get("properties", {})
+            cid = props.get("commentId") or f"p{pages}_c_{len(page_comments)+1}"
+            if cid in page_seen:
+                continue
+            page_seen.add(cid)
+
+            author_obj = cep.get("author", {})
+            author = author_obj.get("displayName") or props.get("authorButtonA11y") or "Commenter"
+            author_id = author_obj.get("channelId", "")
+            avatar = author_obj.get("avatarThumbnailUrl", "")
+            text = props.get("content", {}).get("content", "")
+            published_time = props.get("publishedTime", "")
+
+            toolbar = cep.get("toolbar", {})
+            likes_text = toolbar.get("likeCountNotliked") or toolbar.get("likeCountLiked") or "0"
+            likes_num = 0
+            try:
+                clean_l = str(likes_text).upper().replace(",", "").strip()
+                if "K" in clean_l:
+                    likes_num = int(float(clean_l.replace("K", "")) * 1000)
+                elif "M" in clean_l:
+                    likes_num = int(float(clean_l.replace("M", "")) * 1000000)
+                elif clean_l.isdigit():
+                    likes_num = int(clean_l)
+            except Exception:
+                pass
+
+            reply_count = 0
+            try:
+                reply_count = int(toolbar.get("replyCount", 0))
+            except Exception:
+                pass
+
+            is_hearted = bool(toolbar.get("heartActiveTooltip"))
+
+            page_comments.append({
+                "id": cid,
+                "author": author,
+                "author_id": author_id,
+                "author_avatar": avatar,
+                "published_time": published_time,
+                "likes": likes_num,
+                "likes_display": likes_text,
+                "reply_count": reply_count,
+                "is_pinned": False,
+                "is_hearted": is_hearted,
+                "text": text,
+                "video_id": item_id
+            })
+    return page_comments
+
+
+def _paginate_innertube_comments(
+    session: requests.Session,
+    api_key: str,
+    client_version: str,
+    innertube_endpoint: str,
+    token: Optional[str],
+    item_id: str,
+    title: str,
+    limit: int,
+    skip_in_page: int,
+    t0: float,
+    source_type: str = "video",
+) -> dict:
+    """Shared bounded InnerTube comment pagination engine for videos and Community Posts."""
+    comments = []
+    seen_ids = set()
+    seen_tokens = set()
+    unique_authors = set()
+    total_likes = 0
+    pages = 0
+    has_more = False
+    next_cursor = None
+    max_pages = min(2500, max(60, (limit // 12) + 25))
+    soft_time_limit = 42.0
+
+    while token and token not in seen_tokens and len(comments) < limit and pages < max_pages:
+        if pages > 0 and (time.time() - t0) > soft_time_limit and len(comments) > 0:
+            has_more = True
+            next_cursor = _encode_cursor("ctm1:", {
+                "t": token,
+                "s": skip_in_page,
+                "k": api_key,
+                "v": client_version,
+                "ep": innertube_endpoint,
+                "st": source_type,
+                "title": title,
+            })
+            break
+
+        seen_tokens.add(token)
+        pages += 1
+        current_page_token = token
+
+        c_payload = {
+            "context": {
+                "client": {
+                    "clientName": "WEB",
+                    "clientVersion": client_version
+                }
+            },
+            "continuation": current_page_token
+        }
+        r_c = session.post(f"https://www.youtube.com/youtubei/v1/{innertube_endpoint}?key={api_key}", json=c_payload, timeout=12)
+        if r_c.status_code != 200:
+            break
+        c_data = r_c.json()
+
+        next_token = _extract_next_continuation_token(c_data.get("onResponseReceivedEndpoints", []))
+        mutations = c_data.get("frameworkUpdates", {}).get("entityBatchUpdate", {}).get("mutations", [])
+        page_comments = _parse_comment_entity_payloads(mutations, pages, item_id)
+
+        slice_comments = page_comments[skip_in_page:] if skip_in_page > 0 else page_comments
+        hit_limit_mid_page = False
+        for offset_j, item_c in enumerate(slice_comments):
+            cid = item_c.get("id")
+            if cid and cid in seen_ids:
+                continue
+            if len(comments) >= limit:
+                has_more = True
+                next_cursor = _encode_cursor("ctm1:", {
+                    "t": current_page_token,
+                    "s": skip_in_page + offset_j,
+                    "k": api_key,
+                    "v": client_version,
+                    "ep": innertube_endpoint,
+                    "st": source_type,
+                    "title": title,
+                })
+                hit_limit_mid_page = True
+                break
+
+            if cid:
+                seen_ids.add(cid)
+            item_copy = dict(item_c)
+            item_copy["idx"] = len(comments) + 1
+            unique_authors.add(item_copy["author"])
+            total_likes += item_copy["likes"]
+            comments.append(item_copy)
+
+        if hit_limit_mid_page:
+            break
+
+        skip_in_page = 0
+        if len(comments) >= limit and next_token:
+            has_more = True
+            next_cursor = _encode_cursor("ctm1:", {
+                "t": next_token,
+                "s": 0,
+                "k": api_key,
+                "v": client_version,
+                "ep": innertube_endpoint,
+                "st": source_type,
+                "title": title,
+            })
+            break
+
+        token = next_token
+
+    return {
+        "success": True,
+        "video_id": item_id,
+        "source_type": source_type,
+        "title": title,
+        "total_comments": len(comments),
+        "unique_commenters": len(unique_authors),
+        "total_likes": total_likes,
+        "has_more": has_more,
+        "continuation_token": next_cursor,
+        "pages_fetched": pages,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "comments": comments
+    }
+
+
+def fetch_community_post_comments(
+    post_id: str,
+    max_comments: int = 300,
+    continuation_token: Optional[str] = None,
+) -> dict:
+    """
+    Direct InnerTube Community Post Comments Fetcher (resolve_url -> FEpost_detail /browse -> /browse continuation).
+    """
+    t0 = time.time()
+    session = _create_youtube_comments_session()
+    limit = max(1, int(max_comments or 300))
+    cursor = _decode_cursor(continuation_token, "ctm1:")
+
+    try:
+        api_key = cursor.get("k") if cursor else None
+        client_version = cursor.get("v") if cursor else "2.20261210.10.00"
+        title = cursor.get("title") if cursor else None
+        token = cursor.get("t") if cursor else (continuation_token if continuation_token and not cursor else None)
+        skip_in_page = max(0, int(cursor.get("s") or 0)) if cursor else 0
+
+        if not api_key or not token:
+            resp = session.get(f"https://www.youtube.com/post/{post_id}", timeout=12)
+            if resp.status_code != 200:
+                return {"success": False, "error": f"Failed to load YouTube Community Post (Status {resp.status_code})"}
+
+            html = resp.text
+            if not api_key:
+                m_key = re.search(r'"INNERTUBE_API_KEY":"([^"]+)"', html)
+                if not m_key:
+                    return {"success": False, "error": "Could not extract InnerTube API key from Community Post."}
+                api_key = m_key.group(1)
+
+            m_ver = re.search(r'"clientVersion":"([^"]+)"', html)
+            if m_ver:
+                client_version = m_ver.group(1)
+
+            if not token:
+                ru = session.post(
+                    f"https://www.youtube.com/youtubei/v1/navigation/resolve_url?key={api_key}",
+                    json={
+                        "context": {"client": {"clientName": "WEB", "clientVersion": client_version}},
+                        "url": f"https://www.youtube.com/post/{post_id}",
+                    },
+                    timeout=12,
+                )
+                if ru.status_code != 200:
+                    return {"success": False, "error": "Could not resolve Community Post endpoint."}
+                be = ru.json().get("endpoint", {}).get("browseEndpoint", {})
+                if not be.get("browseId"):
+                    return {"success": False, "error": "Community Post not found, deleted, or unavailable."}
+
+                rb = session.post(
+                    f"https://www.youtube.com/youtubei/v1/browse?key={api_key}",
+                    json={
+                        "context": {"client": {"clientName": "WEB", "clientVersion": client_version}},
+                        "browseId": be.get("browseId"),
+                        "params": be.get("params"),
+                    },
+                    timeout=12,
+                )
+                if rb.status_code != 200:
+                    return {"success": False, "error": "Failed to fetch Community Post detail view."}
+                rb_data = rb.json()
+                rb_str = json.dumps(rb_data)
+
+                if not title:
+                    channel_name = (
+                        rb_data.get("metadata", {})
+                        .get("channelMetadataRenderer", {})
+                        .get("title", "Creator")
+                    )
+                    snippet = ""
+                    m_runs = re.search(r'"backstagePostRenderer":\s*\{.*?"contentText":\s*\{"runs":\s*(\[.*?\])', rb_str)
+                    if m_runs:
+                        try:
+                            runs = json.loads(m_runs.group(1))
+                            snippet = "".join(r.get("text", "") for r in runs if isinstance(r, dict)).strip()
+                        except Exception:
+                            pass
+                    if snippet:
+                        short_snip = (snippet[:58].rstrip() + "...") if len(snippet) > 58 else snippet
+                        title = f"{channel_name} Post: {short_snip}"
+                    else:
+                        title = f"{channel_name} Community Post [{post_id}]"
+
+                m_cir = re.findall(r'"continuationItemRenderer":\s*\{.*?"token":\s*"([^"]+)"', rb_str)
+                if m_cir:
+                    token = m_cir[0]
+
+        title = title or f"Community Post [{post_id}]"
+        if not token:
+            return {
+                "success": True,
+                "video_id": post_id,
+                "source_type": "community_post",
+                "title": title,
+                "total_comments": 0,
+                "unique_commenters": 0,
+                "total_likes": 0,
+                "has_more": False,
+                "continuation_token": None,
+                "comments": [],
+                "message": "Comments are disabled or empty on this Community Post."
+            }
+
+        return _paginate_innertube_comments(
+            session=session,
+            api_key=api_key,
+            client_version=client_version,
+            innertube_endpoint="browse",
+            token=token,
+            item_id=post_id,
+            title=title,
+            limit=limit,
+            skip_in_page=skip_in_page,
+            t0=t0,
+            source_type="community_post",
+        )
+    except Exception as e:
+        print(f"[Community Post Comments Error] {e}")
+        return {"success": False, "error": str(e), "video_id": post_id}
+
 
 def fetch_video_comments(
     video_id: str,
