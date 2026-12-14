@@ -2510,6 +2510,8 @@ def _create_youtube_comments_session() -> requests.Session:
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept-Language": "en-US,en;q=0.9",
     })
+    session.cookies.set("SOCS", "CAESEwgDEgk2ODQzMjY3OTgaAmVuIAEaBgiA_LyaBg", domain=".youtube.com")
+    session.cookies.set("CONSENT", "YES+cb", domain=".youtube.com")
     proxies = _get_youtube_proxies()
     if proxies:
         session.proxies.update(proxies)
@@ -4378,7 +4380,9 @@ def fetch_video_transcript(
 
                 if not caption_tracks:
                     rw = w_sess.get(f"https://www.youtube.com/watch?v={video_id}", timeout=12)
+                    diag_info["watch_status"] = rw.status_code
                     if rw.status_code == 200:
+                        diag_info["watch_len"] = len(rw.text)
                         diag_info["watch_logged_in"] = ('"LOGGED_IN":true' in rw.text)
                         if "LOGIN_REQUIRED" in rw.text or "Sign in to confirm" in rw.text:
                             saw_bot_block = True
