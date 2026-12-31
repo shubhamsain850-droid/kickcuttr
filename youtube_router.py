@@ -200,7 +200,7 @@ def yt_analytics_health():
     return {
         "status": "healthy",
         "service": "YouTube Stream Analytics Engine",
-        "version": "1.3.0"
+        "version": "1.4.0"
     }
 
 @router.post("/channel-streams")
@@ -295,7 +295,10 @@ def frozen_ytdlp_analyze_stream(vid: str, stream_title: Optional[str] = None, in
         
         if not found_files:
             err_lower = (p.stderr or "").lower() + " " + (p.stdout or "").lower()
-            if "members" in err_lower and ("join this channel" in err_lower or "available to this channel's members" in err_lower or "members-only" in err_lower or "sponsors" in err_lower or "level:" in err_lower):
+            # Tight phrases only: broad "members"/"sponsors"/"join this
+            # channel" matches fire on public streams of channels that merely
+            # have memberships enabled, causing false MEMBERS_ONLY.
+            if ("available to this channel's members" in err_lower or "join this channel to get access to members-only" in err_lower or "members-only content" in err_lower or "sponsors_only_video" in err_lower):
                 return {
                     "success": False,
                     "error": "MEMBERS_ONLY",
@@ -312,6 +315,15 @@ def frozen_ytdlp_analyze_stream(vid: str, stream_title: Optional[str] = None, in
                     "is_private": True,
                     "title": stream_title,
                     "message": f"Private stream ('{stream_title}') - restricted access.",
+                    "video_id": vid,
+                    "engine": "frozen_ytdlp_fallback"
+                }
+            elif ("video unavailable" in err_lower or "this video has been removed" in err_lower or "video has been removed" in err_lower or "this video is no longer available" in err_lower or "account associated with this video has been terminated" in err_lower):
+                return {
+                    "success": False,
+                    "error": "VIDEO_NOT_FOUND",
+                    "title": stream_title,
+                    "message": "Video not found, deleted, private, or unavailable.",
                     "video_id": vid,
                     "engine": "frozen_ytdlp_fallback"
                 }
@@ -417,7 +429,7 @@ def analyze_stream_endpoint(
         innertube_res = fetch_innertube_stream_data(vid, include_all_chat=False)
         if innertube_res and innertube_res.get("success"):
             return innertube_res
-        if innertube_res and innertube_res.get("error") in ("MEMBERS_ONLY", "PRIVATE_STREAM", "NO_CHAT_AVAILABLE"):
+        if innertube_res and innertube_res.get("error") in ("MEMBERS_ONLY", "PRIVATE_STREAM", "NO_CHAT_AVAILABLE", "VIDEO_NOT_FOUND"):
             return innertube_res
     except Exception as e:
         print(f"[InnerTube Engine Error] Video {vid}: {e}. Switching to frozen yt-dlp fallback...")
@@ -458,7 +470,7 @@ def fetch_chat_endpoint(
         )
         if res and res.get("success"):
             return res
-        if res and res.get("error") in ("MEMBERS_ONLY", "PRIVATE_STREAM", "NO_CHAT_AVAILABLE"):
+        if res and res.get("error") in ("MEMBERS_ONLY", "PRIVATE_STREAM", "NO_CHAT_AVAILABLE", "VIDEO_NOT_FOUND"):
             return res
     except Exception as e:
         print(f"[Fetch-Chat InnerTube Error] Video {vid}: {e}. Switching to frozen yt-dlp fallback...")

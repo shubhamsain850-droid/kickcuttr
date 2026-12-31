@@ -1897,12 +1897,26 @@ def _fetch_player_meta(video_id: str, timeout: int = 6, sess: Optional[requests.
 
 
 def _check_playability_restriction(video_id: str, title: str, html_lower: str = "", player_meta: Optional[dict] = None) -> Optional[dict]:
-    ps_text = ((player_meta or {}).get("raw_ps") or "") + " " + html_lower
-    if "members" in ps_text and (
-        "join this channel" in ps_text
-        or "members-only" in ps_text
-        or "sponsors_only_video" in ps_text
+    # Members-only ONLY when playability itself is not OK and says so in
+    # tight members-only terms. Status OK = public video, never
+    # members-only, whatever else the page contains -- public streams of
+    # channels with memberships enabled carry "Join this channel and
+    # unlock members-only perks" text, which caused false MEMBERS_ONLY
+    # on a public live stream whose chat was simply empty/off
+    # (PtVnsPp6nqQ). Loose "members"/"join this channel" matching over
+    # the whole page HTML must not come back.
+    status = str((player_meta or {}).get("status") or "").upper()
+    if status == "OK":
+        return None
+    raw_ps = (player_meta or {}).get("raw_ps") or ""
+    # Trust the structured playabilityStatus first; only fall back to
+    # page HTML when /player gave us nothing.
+    ps_text = raw_ps if raw_ps else html_lower
+    if (
+        "sponsors_only_video" in ps_text
         or "available to this channel's members" in ps_text
+        or "join this channel to get access to members-only" in ps_text
+        or "members-only content" in ps_text
     ):
         return {
             "success": False,
@@ -1913,13 +1927,22 @@ def _check_playability_restriction(video_id: str, title: str, html_lower: str = 
             "video_id": video_id,
             "engine": "innertube",
         }
-    if "private" in ps_text and ("this video is private" in ps_text or "private video" in ps_text):
+    if "this video is private" in ps_text or "private video" in ps_text:
         return {
             "success": False,
             "error": "PRIVATE_STREAM",
             "is_private": True,
             "title": title,
             "message": f"Private stream ('{title}') - restricted access.",
+            "video_id": video_id,
+            "engine": "innertube",
+        }
+    if status == "ERROR" or "video unavailable" in ps_text:
+        return {
+            "success": False,
+            "error": "VIDEO_NOT_FOUND",
+            "title": title,
+            "message": "Video not found, deleted, private, or unavailable.",
             "video_id": video_id,
             "engine": "innertube",
         }
@@ -2133,6 +2156,8 @@ def fetch_innertube_stream_data(
                     "message": (
                         f"Stream '{title}' is scheduled/upcoming and has not aired yet."
                         if player_meta.get("is_upcoming")
+                        else "Live chat is empty or turned off for this stream yet - no chat messages to extract right now."
+                        if player_meta.get("is_live")
                         else f"Live chat replay was not found or is disabled for '{title}'."
                     ),
                     "video_id": video_id,
